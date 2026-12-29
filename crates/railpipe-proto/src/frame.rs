@@ -314,4 +314,92 @@ mod tests {
         let err = Frame::decode(&wire).unwrap_err();
         assert!(matches!(err, FrameError::IntegrityMismatch { .. }));
     }
+
+    #[test]
+    fn empty_payload_frame_roundtrips_at_34_bytes() {
+        let frame = Frame::new(MsgType::Ping, 0, 0, Vec::new())
+            .with_flags(FrameFlags::ZERO_DEDUP);
+        let wire = frame.encode().unwrap();
+        assert_eq!(wire.len(), FRAME_OVERHEAD);
+        assert_eq!(frame.wire_len(), FRAME_OVERHEAD);
+
+        let decoded = Frame::decode(&wire).unwrap();
+        assert_eq!(decoded, frame);
+
+        let mut stream = std::io::Cursor::new(Vec::new());
+        assert_eq!(frame.write_to(&mut stream).unwrap(), FRAME_OVERHEAD);
+        stream.set_position(0);
+        assert_eq!(Frame::read_from(&mut stream).unwrap(), frame);
+    }
+
+    #[test]
+    fn invalid_magic_unknown_type_truncated_and_oversized_fail() {
+        let frame = Frame::new(MsgType::ChunkData, 3, 9, b"payload-data".to_vec());
+        let wire = frame.encode().unwrap();
+
+        // Shorter than overhead
+        assert!(matches!(
+            Frame::decode(&wire[..10]).unwrap_err(),
+            FrameError::Truncated { .. }
+        ));
+        // Truncated payload
+        assert!(matches!(
+            Frame::decode(&wire[..wire.len() - 1]).unwrap_err(),
+            FrameError::Truncated { .. }
+        ));
+        // Corrupted magic
+        let mut bad_magic = wire.clone();
+        bad_magic[0] = b'X';
+        assert!(matches!(
+            Frame::decode(&bad_magic).unwrap_err(),
+            FrameError::InvalidMagic(_)
+        ));
+        // Unknown message type
+        let mut bad_type = wire.clone();
+        bad_type[4] = 0xFE;
+        assert!(matches!(
+            Frame::decode(&bad_type).unwrap_err(),
+            FrameError::UnknownMsgType(0xFE)
+        ));
+        // Corrupted BLAKE3 trailer byte
+        let mut bad_tag = wire.clone();
+        *bad_tag.last_mut().unwrap() ^= 0x80;
+        assert!(matches!(
+            Frame::decode(&bad_tag).unwrap_err(),
+            FrameError::IntegrityMismatch {
+                file_id: 3,
+                chunk_idx: 9
+            }
+        ));
+        // Oversized payload length in header
+        let mut huge_header = [0u8; FRAME_HEADER_LEN];
+        huge_header[0..4].copy_from_slice(&FRAME_MAGIC);
+        huge_header[4] = MsgType::ChunkData as u8;
+        huge_header[14..18].copy_from_slice(&((MAX_PAYLOAD_LEN as u32) + 1).to_le_bytes());
+        assert!(matches!(
+            Frame::decode_header(&huge_header).unwrap_err(),
+            FrameError::PayloadTooLarge(_)
+        ));
+    }
+
+    #[test]
+    fn stream_roundtrips_back_to_back_frames() {
+        let frames = vec![
+            Frame::new(MsgType::Hello, 0, 0, b"hello".to_vec()),
+            Frame::new(MsgType::SuperBlockData, 42, 1, vec![0x5A; 2048])
+                .with_flags(FrameFlags::SUPERBLOCK.with(FrameFlags::COMPRESSED_ZSTD)),
+            Frame::new(MsgType::SessionDone, 42, 2, Vec::new())
+                .with_flags(FrameFlags::LAST_CHUNK),
+        ];
+
+        let mut buf = Vec::new();
+        for f in &frames {
+            f.write_to(&mut buf).unwrap();
+        }
+        let mut cursor = std::io::Cursor::new(buf);
+        for expected in &frames {
+            let got = Frame::read_from(&mut cursor).unwrap();
+            assert_eq!(&got, expected);
+        }
+    }
 }

@@ -80,4 +80,24 @@ mod tests {
         drop(item);
         assert_eq!(prod.available_bytes(), 2 * 1024 * 1024);
     }
+
+    #[tokio::test]
+    async fn ring_buffer_clamps_minimum_capacity_and_streams_in_order() {
+        let (prod, mut cons) = bounded_ring_buffer::<u32>(64);
+        assert_eq!(prod.capacity_bytes(), 1024 * 1024);
+
+        let chunk = 256 * 1024;
+        for i in 0..3u32 {
+            prod.push(i, chunk).await.unwrap();
+        }
+        assert_eq!(prod.available_bytes(), 256 * 1024);
+
+        for expected in 0..3u32 {
+            let item = cons.pop().await.unwrap();
+            assert_eq!(item.value, expected);
+            assert_eq!(item.bytes, chunk);
+            drop(item);
+        }
+        assert_eq!(prod.available_bytes(), prod.capacity_bytes());
+    }
 }

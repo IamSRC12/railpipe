@@ -98,4 +98,66 @@ mod tests {
             assert_eq!(dec, input);
         }
     }
+
+    #[test]
+    fn empty_and_incompressible_payloads_bypass_compression() {
+        for codec in [CompressionCodec::Lz4, CompressionCodec::Zstd(1), CompressionCodec::Zstd(3)] {
+            let (empty_out, empty_used) = compress(&[], codec).unwrap();
+            assert!(empty_out.is_empty());
+            assert_eq!(empty_used, CompressionCodec::None);
+        }
+
+        // Deterministic pseudo-random bytes (xorshift64) that should not shrink.
+        let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+        let random_bytes: Vec<u8> = (0..8192)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                (state & 0xFF) as u8
+            })
+            .collect();
+
+        for codec in [CompressionCodec::Lz4, CompressionCodec::Zstd(2)] {
+            let (out, used) = compress(&random_bytes, codec).unwrap();
+            assert_eq!(used, CompressionCodec::None);
+            assert_eq!(out, random_bytes);
+        }
+    }
+
+    #[test]
+    fn select_codec_follows_link_speed_thresholds() {
+        assert_eq!(select_codec(LZ4_FAST_LINK_BPS), CompressionCodec::Lz4);
+        assert_eq!(select_codec(LZ4_FAST_LINK_BPS * 2.0), CompressionCodec::Lz4);
+        assert_eq!(select_codec(12.0 * 1024.0 * 1024.0), CompressionCodec::Zstd(1));
+        assert_eq!(select_codec(4.0 * 1024.0 * 1024.0), CompressionCodec::Zstd(3));
+    }
+
+    #[test]
+    fn corrupted_lz4_and_zstd_payloads_error_cleanly() {
+        let garbage = b"\xFF\xFF\xFF\xFFnot-valid-compressed-stream";
+        assert!(matches!(
+            decompress(garbage, FrameFlags::COMPRESSED_LZ4),
+            Err(RailPipeError::Compression(_))
+        ));
+        assert!(matches!(
+            decompress(garbage, FrameFlags::COMPRESSED_ZSTD),
+            Err(RailPipeError::Compression(_))
+        ));
+    }
+
+    #[test]
+    fn compress_batch_roundtrips_mixed_blocks() {
+        let blocks = vec![
+            Vec::new(),
+            b"repeatable log line for superblock packing\n".repeat(120),
+            b"another compressible block with json keys\n".repeat(80),
+        ];
+        let results = compress_batch(&blocks, CompressionCodec::Zstd(1)).unwrap();
+        assert_eq!(results.len(), blocks.len());
+        for (orig, (enc, used)) in blocks.iter().zip(results.iter()) {
+            let dec = decompress(enc, codec_to_flag(*used)).unwrap();
+            assert_eq!(&dec, orig);
+        }
+    }
 }
