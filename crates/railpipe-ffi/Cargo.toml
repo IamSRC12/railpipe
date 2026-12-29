@@ -1,0 +1,24 @@
+[package]
+name = "railpipe-ffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib", "lib"]
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "src/bin/uniffi-bindgen.rs"
+
+[dependencies]
+railpipe-proto.workspace = true
+railpipe-core.workspace = true
+uniffi.workspace = true
+tokio.workspace = true
+thiserror.workspace = true
+parking_lot.workspace = true
+hex.workspace = true
+zip.workspace = true
+serde_json.workspace = true
+tracing.workspace = true

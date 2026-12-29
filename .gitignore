@@ -1,0 +1,28 @@
+# Rust / Cargo
+/target/
+/desktop/src-tauri/target/
+Cargo.lock.bak
+
+# Node / Frontend
+node_modules/
+/desktop/dist/
+*.log
+
+# Android / Gradle
+/android/.gradle/
+/android/build/
+/android/app/build/
+/android/local.properties
+/android/keystore.properties
+*.jks
+*.keystore
+
+# Packaged binaries (uploaded to GitHub Releases)
+/dist-releases/
+
+# Temp / OS
+.DS_Store
+Thumbs.db
+*.tmp
+bench*.out
+bench*.err

@@ -1,0 +1,17 @@
+[package]
+name = "railpipe-bench"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+railpipe-proto.workspace = true
+railpipe-core.workspace = true
+tokio.workspace = true
+async-trait.workspace = true
+blake3.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+hex.workspace = true

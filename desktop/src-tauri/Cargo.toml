@@ -1,0 +1,27 @@
+[workspace]
+
+[package]
+name = "railpipe-desktop"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+
+[lib]
+name = "railpipe_desktop_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+railpipe-core = { path = "../../crates/railpipe-core" }
+railpipe-proto = { path = "../../crates/railpipe-proto" }
+tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
+tokio = { version = "1.43", features = ["full"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+hex = "0.4"
+walkdir = "2.5"
+parking_lot = "0.12"
+tracing = "0.1"

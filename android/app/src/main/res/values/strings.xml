@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">RailPipe</string>
+    <string name="notification_channel_name">RailPipe Transfers</string>
+    <string name="notification_channel_desc">Active multi-path file transfer sessions</string>
+</resources>
