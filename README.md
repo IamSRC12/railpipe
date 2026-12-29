@@ -2,8 +2,7 @@
 
 Open-source, zero-cloud, multi-path local file transfer protocol and cross-platform app (`Android ↔ Windows`, `Android ↔ Android`) that bonds **Direct Wi-Fi / LAN** and **USB (ADB multi-stream)** simultaneously.
 
-- **Protocol Spec:** [docs/PROTOCOL.md](docs/PROTOCOL.md)
-- **License:** Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE)
+- **[Download Latest Release (`v0.1.0`)](https://github.com/IamSRC12/railpipe/releases/latest)** · [Protocol Spec](docs/PROTOCOL.md) · Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE)
 
 ## Screenshots
 
@@ -71,7 +70,7 @@ Raw wire throughput is bounded by physical link limits (radio contention, USB 2.
 
 Run on real loopback kernel TCP sockets (`railpipe-bench`):
 
-- **Rust Workspace Tests:** `18 passed, 0 failed` (`railpipe-proto`: 6, `railpipe-core`: 12) + `3 passed` desktop WLAN tests
+- **Rust Workspace Tests:** `26 passed, 0 failed` (`railpipe-proto`: 9, `railpipe-core`: 17) + `3 passed` desktop WLAN tests
 - **`[1]` Large Stream** (96 MiB dual real TCP, shaped to 2.4 GHz Wi-Fi 6 + USB 2.0 ADB caps):
   `wire=34.70 MB/s | eff=34.69 MB/s | 2767 ms | wifi-2.4ghz 40.00 MB (win=4) + usb-2.0-adb 57.00 MB (win=16) | BLAKE3=true`
 - **`[2]` Small-File Storm** (5,000 tiny code files):
