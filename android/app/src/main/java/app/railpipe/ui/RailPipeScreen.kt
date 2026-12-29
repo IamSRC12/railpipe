@@ -156,12 +156,8 @@ fun RailPipeScreen(
     }
     LaunchedEffect(speedResult) {
         speedResult?.let { res ->
-            val base = res.mbPerSec.toFloat()
-            speedHistory = List(20) { i ->
-                val ramp = ((i + 4f) / 14f).coerceAtMost(1f)
-                val wave = 1f + kotlin.math.sin(i * 0.7f) * 0.07f
-                (base * ramp * wave).coerceAtLeast(0.2f)
-            }
+            // Append only real measured throughput sample (zero synthetic sine wave)
+            speedHistory = speedHistory.drop(1) + res.mbPerSec.toFloat().coerceAtLeast(0f)
         }
     }
 
@@ -477,7 +473,7 @@ fun RailPipeScreen(
                             val frac = if (f.totalBytes > 0UL) {
                                 (f.transferredBytes.toFloat() / f.totalBytes.toFloat()).coerceIn(0f, 1f)
                             } else 1f
-                            val tag = if (f.dedupSkipped) "Exact Match" else if (f.lane == "B") "Media Bypass" else "Zstd"
+                            val tag = if (f.dedupSkipped) "Exact Match" else if (f.lane == "B") "Media Bypass" else "Compressed (LZ4/Zstd)"
                             QueueFileRow(
                                 title = "${f.relPath} ($tag)",
                                 subtitle = "${formatBytes(f.transferredBytes.toLong())} of ${formatBytes(f.totalBytes.toLong())}",
@@ -491,7 +487,7 @@ fun RailPipeScreen(
                     } else if (pickedFiles.isNotEmpty()) {
                         pickedFiles.take(10).forEachIndexed { idx, f ->
                             if (idx > 0) HorizontalDivider(color = colors.border, modifier = Modifier.padding(vertical = 10.dp))
-                            val tag = if (f.sizeBytes >= 4L * 1024L * 1024L) "Media Bypass" else "Zstd"
+                            val tag = if (f.sizeBytes >= 4L * 1024L * 1024L) "Media Bypass" else "Compressed (LZ4/Zstd)"
                             QueueFileRow(
                                 title = "${f.displayName} ($tag)",
                                 subtitle = "${formatBytes(f.sizeBytes)} · Staged to send",

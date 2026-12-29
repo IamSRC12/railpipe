@@ -6,7 +6,7 @@ RailPipe is an open-source, zero-cloud, multi-path local file transfer protocol 
 
 - **Android** always hosts the TCP listeners (default port `47200`) and UDP discovery beacon (port `47201`).
 - **Windows** always initiates outbound TCP connections — both over Wi-Fi/LAN and over `adb forward tcp:<local> tcp:47200`.
-- Once connected, the protocol is fully symmetric: either peer can send or receive files in the same session.
+- **v0.1.0 Direction Support:** `Windows → Android` and `Android → Android` are fully implemented. `Android → Windows` receiving is planned for `v0.2` (Windows desktop intentionally does not open an inbound TCP listener to stay firewall-popup-free).
 
 ## 2. Binary Wire Frame (34 Bytes Exact Overhead)
 
@@ -55,6 +55,9 @@ When `Flags::ENCRYPTED` is set, `Payload` contains:
 | 0x11  | `Pong`            | Either      | RTT response |
 | 0x12  | `Cancel`          | Either      | Abort transfer cleanly |
 | 0x13  | `Error`           | Either      | Structured error code + message |
+| 0x14  | `SpeedTestStart`  | Client→Host | Begin zero-disk RAM-to-socket throughput burst (`duration_ms`, `chunk_size`) |
+| 0x15  | `SpeedTestChunk`  | Client→Host | 512 KiB reused RAM burst frame (`0` disk I/O) |
+| 0x16  | `SpeedTestResult` | Host→Client | Measured `bytes_received`, `elapsed_ms`, `wire_bps` |
 
 ## 4. Frame Flags
 
@@ -80,8 +83,8 @@ When `Flags::ENCRYPTED` is set, `Payload` contains:
 
 - **Lane A (Small & Compressible):** Files `< 4 MB` or files with 3-point Shannon entropy `< 7.2 bits/byte`.
   - Packed into `4 MB` virtual super-blocks to eliminate per-file round-trip handshakes.
-  - FastCDC (Gear rolling hash, min 16 KB / avg 64 KB / max 256 KB) delta pre-pass against existing destination files.
-  - Parallel compression across up to 4 CPU threads: LZ4 when pipe EWMA ≥ 20 MB/s, Zstd level 1–3 when slower.
+  - Parallel compression across up to 4 CPU threads: `LZ4` when estimated/measured link speed ≥ 20 MB/s (Wi-Fi 5 / USB), `Zstd` level 1–3 when slower (2.4 GHz Wi-Fi).
+  - *v0.2 Roadmap:* Over-the-wire FastCDC `DeltaRequest` / `DeltaResponse` patch negotiation (the `fastcdc` module is already implemented and unit-benchmarked offline).
 - **Lane B (Large Incompressible):** Files `≥ 4 MB` whose 3-point 4 KB entropy sample (start, middle, end) is `≥ 7.2 bits/byte`.
   - Compression bypassed completely; sliced into uniform `1 MB` chunks.
 - **Zero-Byte Dedup:** Any file whose full BLAKE3 matches an existing destination file is skipped with 0 wire bytes.

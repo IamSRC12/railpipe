@@ -11,7 +11,7 @@ use railpipe_proto::{
     AttachPipeAck, AttachPipeMsg, CHUNK_SIZE_LARGE, ChunkAckMsg, ChunkRejectMsg,
     DEFAULT_RING_BUFFER_BYTES, FileEntry, FileProgress, FileResumeState, FRAME_HEADER_LEN, Frame,
     FrameFlags, HandshakeAck, HandshakeHello, LaneKind, ManifestAck, MsgType, PROTOCOL_VERSION,
-    SecurityMode, SpeedTestResultMsg, SpeedTestStartMsg, TELEMETRY_INTERVAL_MS,
+    PipeKind, SecurityMode, SpeedTestResultMsg, SpeedTestStartMsg, TELEMETRY_INTERVAL_MS,
     TelemetrySnapshot, TransferManifest, TransferState,
 };
 
@@ -19,7 +19,7 @@ use crate::compression::{codec_to_flag, compress_batch, decompress, select_codec
 use crate::crypto::{EphemeralKeyPair, SessionCrypto, random_bytes};
 use crate::entropy::{classify_lane, sample_file_entropy};
 use crate::error::{RailPipeError, Result};
-use crate::scheduler::{ChunkKey, PlexoScheduler, WorkItem};
+use crate::scheduler::{ChunkKey, PlexoScheduler, WorkItem, WorkPayload};
 use crate::storage::meta::MetaSidecar;
 use crate::storage::ring_buffer::bounded_ring_buffer;
 use crate::storage::{RandomAccessFile, hash_file_blake3};
@@ -66,7 +66,10 @@ pub struct SessionConfig {
     pub ring_buffer_bytes: usize,
     pub watchdog_timeout_ms: u64,
     pub tail_race_enabled: bool,
-    pub estimated_link_bps: f64,
+    /// Optional explicit link throughput estimate (bytes/sec) from a recent Speed Test.
+    /// When `None`, automatically derived from the actual active pipe kinds (e.g. `Wifi24` -> 12 MB/s -> Zstd;
+    /// `Wifi5`/`UsbAdb`/`Usb3` -> >= 28 MB/s -> LZ4).
+    pub estimated_link_bps: Option<f64>,
 }
 
 impl Default for SessionConfig {
@@ -78,9 +81,29 @@ impl Default for SessionConfig {
             ring_buffer_bytes: DEFAULT_RING_BUFFER_BYTES,
             watchdog_timeout_ms: railpipe_proto::WATCHDOG_TIMEOUT_MS,
             tail_race_enabled: true,
-            estimated_link_bps: 25.0 * 1024.0 * 1024.0,
+            estimated_link_bps: None,
         }
     }
+}
+
+/// Derive a realistic aggregate link speed estimate (bytes/sec) from actual active pipe kinds.
+/// Used to choose Zstd level 1–3 on slower 2.4 GHz links vs LZ4 on faster Wi-Fi 5 / USB links.
+pub fn estimate_link_bps_for_pipes(primary: &dyn Transport, extras: &[Arc<dyn Transport>]) -> f64 {
+    let single = |kind: PipeKind| -> f64 {
+        match kind {
+            PipeKind::Wifi24 => 12.0 * 1024.0 * 1024.0,
+            PipeKind::Wifi5 => 45.0 * 1024.0 * 1024.0,
+            PipeKind::UsbAdb => 32.0 * 1024.0 * 1024.0,
+            PipeKind::Usb3 => 180.0 * 1024.0 * 1024.0,
+            PipeKind::Ethernet => 110.0 * 1024.0 * 1024.0,
+            PipeKind::LoopbackSim => 25.0 * 1024.0 * 1024.0,
+        }
+    };
+    let mut total = single(primary.pipe_kind());
+    for p in extras {
+        total += single(p.pipe_kind());
+    }
+    total
 }
 
 /// Summary outcome returned when a session finishes.
@@ -402,12 +425,13 @@ impl RailPipeSender {
             .map(|r| (r.file_id, r.completed_chunks.into_iter().collect()))
             .collect();
 
-        // 4. Build WorkItems for Lane A (super-blocks + optional delta + parallel compression) and Lane B (1 MiB raw)
+        // 4. Build WorkItems for Lane A (4 MiB super-blocks + parallel compression) and Lane B (lazy 1 MiB handles).
+        // NOTE: FastCDC over-the-wire DeltaRequest/DeltaResponse is scheduled for v0.2; v0.1.0 sends compressed
+        // Lane A super-blocks and skips exact BLAKE3 matches with zero wire bytes.
         let mut work_items: Vec<WorkItem> = Vec::new();
         let mut bytes_saved_compression = 0u64;
-        let mut bytes_saved_delta = 0u64;
+        let bytes_saved_delta = 0u64;
         let mut lane_a_inputs: Vec<PackInput> = Vec::new();
-        let delta_basis_requests: HashSet<u32> = mack.delta_candidate_file_ids.into_iter().collect();
 
         for entry in &entries {
             if dedup_set.contains(&entry.file_id) {
@@ -427,21 +451,14 @@ impl RailPipeSender {
                     } else {
                         Vec::new()
                     };
-                    let (payload, is_delta_patch, delta_saved) =
-                        if delta_basis_requests.contains(&entry.file_id) {
-                            (raw, false, 0)
-                        } else {
-                            (raw, false, 0)
-                        };
-                    bytes_saved_delta += delta_saved;
                     lane_a_inputs.push(PackInput {
                         file_id: entry.file_id,
                         rel_path: entry.rel_path.clone(),
                         original_size: entry.size,
                         modified_ms: entry.modified_ms,
                         blake3_hash: entry.blake3_hash,
-                        payload,
-                        is_delta_patch,
+                        payload: raw,
+                        is_delta_patch: false,
                     });
                 }
                 LaneKind::LaneB => {
@@ -461,8 +478,6 @@ impl RailPipeSender {
                         }
                         let offset = chunk_idx as u64 * entry.chunk_size as u64;
                         let len = (entry.size - offset).min(entry.chunk_size as u64) as usize;
-                        let mut buf = vec![0u8; len];
-                        raf.read_exact_at(offset, &mut buf)?;
                         let mut flags = FrameFlags::NONE;
                         if chunk_idx + 1 == entry.chunk_count {
                             flags = flags.with(FrameFlags::LAST_CHUNK);
@@ -476,42 +491,19 @@ impl RailPipeSender {
                             msg_type: MsgType::ChunkData,
                             flags,
                             raw_bytes: len as u64,
-                            payload: Arc::new(buf),
+                            payload: WorkPayload::LazyFile {
+                                raf: raf.clone(),
+                                offset,
+                                len,
+                            },
                         });
                     }
                 }
             }
         }
 
-        // Pack & compress Lane A super-blocks in parallel across up to 4 CPU threads
-        if !lane_a_inputs.is_empty() {
-            let packed = pack_superblocks(lane_a_inputs, 0)?;
-            let raw_blocks: Vec<Vec<u8>> = packed.superblocks.iter().map(|(_, b)| b.clone()).collect();
-            let sb_ids: Vec<u32> = packed.superblocks.iter().map(|(id, _)| *id).collect();
-            let codec = select_codec(config.estimated_link_bps);
-            let compressed = compress_batch(&raw_blocks, codec)?;
-
-            for ((sb_id, raw_block), (cmp_bytes, used_codec)) in
-                sb_ids.into_iter().zip(raw_blocks.into_iter()).zip(compressed.into_iter())
-            {
-                let saved = raw_block.len().saturating_sub(cmp_bytes.len()) as u64;
-                bytes_saved_compression += saved;
-                let flags = FrameFlags::SUPERBLOCK.with(codec_to_flag(used_codec));
-                work_items.push(WorkItem {
-                    key: ChunkKey {
-                        file_id: 0,
-                        chunk_idx: sb_id,
-                        is_superblock: true,
-                    },
-                    msg_type: MsgType::SuperBlockData,
-                    flags,
-                    raw_bytes: raw_block.len() as u64,
-                    payload: Arc::new(cmp_bytes),
-                });
-            }
-        }
-
-        // 5. Attach extra pipes via ATTACH_PIPE + HMAC proof
+        // 5. Attach extra pipes via ATTACH_PIPE + HMAC proof BEFORE selecting Lane A codec
+        // so compression adapts to the real bonded pipe set (e.g. Wifi24 alone -> Zstd; Wifi5/USB -> LZ4).
         let mut verified_extra = Vec::new();
         for pipe in extra_pipes {
             let msg = AttachPipeMsg {
@@ -533,6 +525,37 @@ impl RailPipeSender {
                 if a.accepted {
                     verified_extra.push(pipe);
                 }
+            }
+        }
+
+        // Pack & compress Lane A super-blocks in parallel across up to 4 CPU threads
+        if !lane_a_inputs.is_empty() {
+            let packed = pack_superblocks(lane_a_inputs, 0)?;
+            let raw_blocks: Vec<Vec<u8>> = packed.superblocks.iter().map(|(_, b)| b.clone()).collect();
+            let sb_ids: Vec<u32> = packed.superblocks.iter().map(|(id, _)| *id).collect();
+            let effective_link_bps = config
+                .estimated_link_bps
+                .unwrap_or_else(|| estimate_link_bps_for_pipes(primary_pipe.as_ref(), &verified_extra));
+            let codec = select_codec(effective_link_bps);
+            let compressed = compress_batch(&raw_blocks, codec)?;
+
+            for ((sb_id, raw_block), (cmp_bytes, used_codec)) in
+                sb_ids.into_iter().zip(raw_blocks.into_iter()).zip(compressed.into_iter())
+            {
+                let saved = raw_block.len().saturating_sub(cmp_bytes.len()) as u64;
+                bytes_saved_compression += saved;
+                let flags = FrameFlags::SUPERBLOCK.with(codec_to_flag(used_codec));
+                work_items.push(WorkItem {
+                    key: ChunkKey {
+                        file_id: 0,
+                        chunk_idx: sb_id,
+                        is_superblock: true,
+                    },
+                    msg_type: MsgType::SuperBlockData,
+                    flags,
+                    raw_bytes: raw_block.len() as u64,
+                    payload: WorkPayload::InMemory(Arc::new(cmp_bytes)),
+                });
             }
         }
 
@@ -1470,5 +1493,29 @@ mod tests {
         server2.await.unwrap();
         assert_eq!(out2.dedup_skipped_files, 21);
         assert_eq!(out2.wire_bytes_sent, 0);
+    }
+
+    #[test]
+    fn codec_link_estimate_derives_from_active_pipe_kinds() {
+        struct DummyPipe(PipeKind);
+        #[async_trait::async_trait]
+        impl Transport for DummyPipe {
+            fn pipe_id(&self) -> u64 { 1 }
+            fn pipe_kind(&self) -> PipeKind { self.0 }
+            fn pipe_label(&self) -> &str { "dummy" }
+            async fn send_frame(&self, _frame: &Frame) -> Result<()> { Ok(()) }
+            async fn recv_frame(&self) -> Result<Frame> { Err(RailPipeError::Cancelled) }
+            fn pipe_metrics(&self) -> crate::transport::PipeMetrics { Default::default() }
+            async fn close(&self) -> Result<()> { Ok(()) }
+        }
+        let w24 = DummyPipe(PipeKind::Wifi24);
+        let w24_bps = estimate_link_bps_for_pipes(&w24, &[]);
+        assert!(w24_bps < railpipe_proto::LZ4_FAST_LINK_BPS, "Wifi24 alone should pick Zstd");
+        assert!(matches!(select_codec(w24_bps), railpipe_proto::CompressionCodec::Zstd(_)));
+
+        let usb = DummyPipe(PipeKind::UsbAdb);
+        let bonded_bps = estimate_link_bps_for_pipes(&w24, &[Arc::new(usb)]);
+        assert!(bonded_bps >= railpipe_proto::LZ4_FAST_LINK_BPS, "Wifi24+UsbAdb should pick LZ4");
+        assert_eq!(select_codec(bonded_bps), railpipe_proto::CompressionCodec::Lz4);
     }
 }

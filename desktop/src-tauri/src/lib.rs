@@ -142,6 +142,7 @@ pub struct AppState {
     next_pipe_id: AtomicU64,
     adb_forwards: Arc<Mutex<HashMap<String, AdbForward>>>,
     adb_watcher: Arc<AdbWatcher>,
+    last_speed_test_bps: Arc<Mutex<Option<f64>>>,
 }
 
 impl Default for AppState {
@@ -151,6 +152,7 @@ impl Default for AppState {
             next_pipe_id: AtomicU64::new(1),
             adb_forwards: Arc::new(Mutex::new(HashMap::new())),
             adb_watcher: Arc::new(AdbWatcher::new(DEFAULT_TCP_PORT, 47300)),
+            last_speed_test_bps: Arc::new(Mutex::new(None)),
         }
     }
 }
@@ -414,6 +416,7 @@ async fn run_speed_test(
     adb_local_port: Option<u16>,
     wifi_pipe_kind: Option<PipeKind>,
     duration_ms: Option<u64>,
+    state: State<'_, AppState>,
 ) -> Result<SpeedTestReportDto, String> {
     let dur = duration_ms.unwrap_or(2500).clamp(1000, 6000);
     let mut pipes_out: Vec<PipeSpeedDto> = Vec::new();
@@ -521,6 +524,8 @@ async fn run_speed_test(
     };
 
     let safe_mbs = combined_mb_per_sec.max(0.1);
+    // Persist measured throughput so Lane A compression codec (Zstd vs LZ4) adapts to real link speed
+    *state.last_speed_test_bps.lock() = Some(combined_mb_per_sec * 1024.0 * 1024.0);
     let est_1gb_sec = 1024.0 / safe_mbs;
     let est_5gb_sec = (5.0 * 1024.0) / safe_mbs;
     let est_10gb_sec = (10.0 * 1024.0) / safe_mbs;
@@ -715,6 +720,7 @@ async fn send_files(
         device_name: local_device_name(),
         security_mode,
         qr_secret,
+        estimated_link_bps: *state.last_speed_test_bps.lock(),
         ..SessionConfig::default()
     };
 

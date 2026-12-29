@@ -4,15 +4,16 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
-use tokio::sync::{mpsc, Notify};
+use tokio::sync::{mpsc, Notify, Semaphore};
 
 use railpipe_proto::{
-    ChunkAckMsg, ChunkRejectMsg, FRAME_HEADER_LEN, Frame, FrameFlags, MsgType, PipeKind,
-    PipeTelemetry, WATCHDOG_TIMEOUT_MS,
+    ChunkAckMsg, ChunkRejectMsg, DEFAULT_RING_BUFFER_BYTES, FRAME_HEADER_LEN, Frame, FrameFlags,
+    MsgType, PipeKind, PipeTelemetry, WATCHDOG_TIMEOUT_MS,
 };
 
 use crate::crypto::SessionCrypto;
 use crate::error::{RailPipeError, Result};
+use crate::storage::RandomAccessFile;
 use crate::transport::Transport;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -20,6 +21,56 @@ pub struct ChunkKey {
     pub file_id: u32,
     pub chunk_idx: u32,
     pub is_superblock: bool,
+}
+
+/// Chunk payload backing: keeps Lane B files completely lazy (zero upfront RAM load for 5–10+ GB videos).
+#[derive(Clone)]
+pub enum WorkPayload {
+    /// Pre-encoded bytes already in memory (Lane A 4 MiB super-blocks).
+    InMemory(Arc<Vec<u8>>),
+    /// Positional read on demand from disk or detached Android RawFd.
+    LazyFile {
+        raf: RandomAccessFile,
+        offset: u64,
+        len: usize,
+    },
+}
+
+impl WorkPayload {
+    #[inline]
+    pub fn len(&self) -> usize {
+        match self {
+            Self::InMemory(b) => b.len(),
+            Self::LazyFile { len, .. } => *len,
+        }
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Materialize chunk bytes only when a pipe is actually ready to send them.
+    pub async fn materialize(&self) -> Result<Vec<u8>> {
+        match self {
+            Self::InMemory(b) => Ok((**b).clone()),
+            Self::LazyFile { raf, offset, len } => {
+                let raf = raf.clone();
+                let off = *offset;
+                let want = *len;
+                let data = tokio::task::spawn_blocking(move || -> std::io::Result<Vec<u8>> {
+                    let mut buf = vec![0u8; want];
+                    if want > 0 {
+                        raf.read_exact_at(off, &mut buf)?;
+                    }
+                    Ok(buf)
+                })
+                .await
+                .map_err(|e| RailPipeError::Io(std::io::Error::other(e.to_string())))??;
+                Ok(data)
+            }
+        }
+    }
 }
 
 /// Prepared unit of work placed in the Plexo scheduler's single shared queue.
@@ -30,8 +81,8 @@ pub struct WorkItem {
     pub flags: FrameFlags,
     /// Original uncompressed byte count this chunk represents (for effective throughput accounting).
     pub raw_bytes: u64,
-    /// Payload bytes ready to send (already compressed if Lane A; raw 1 MiB if Lane B).
-    pub payload: Arc<Vec<u8>>,
+    /// Payload backing (in-memory for Lane A super-blocks; lazy positional handle for Lane B).
+    pub payload: WorkPayload,
 }
 
 #[derive(Clone)]
@@ -87,6 +138,8 @@ pub struct PlexoScheduler {
     crypto: Arc<SessionCrypto>,
     watchdog_timeout: Duration,
     tail_race_enabled: bool,
+    /// Bounded sender in-flight byte budget (24 MiB default) so multi-GB files never spike RAM.
+    inflight_budget: Arc<Semaphore>,
     next_pipe_seq: AtomicU64,
     /// Optional hook invoked whenever a chunk is confirmed: `(key, raw_bytes, wire_bytes)`.
     on_chunk_confirmed: Option<Arc<dyn Fn(ChunkKey, u64, u64) + Send + Sync>>,
@@ -141,6 +194,7 @@ impl PlexoScheduler {
             crypto,
             watchdog_timeout: Duration::from_millis(watchdog_timeout_ms.unwrap_or(WATCHDOG_TIMEOUT_MS)),
             tail_race_enabled,
+            inflight_budget: Arc::new(Semaphore::new(DEFAULT_RING_BUFFER_BYTES)),
             next_pipe_seq: AtomicU64::new(100),
             on_chunk_confirmed,
         })
@@ -260,6 +314,25 @@ impl PlexoScheduler {
                     flags = flags.with(FrameFlags::TAIL_RACE_DUP);
                 }
 
+                // Bounded sender memory budget: materialize one chunk at a time from disk/RawFd
+                let need_permits = item.payload.len().min(DEFAULT_RING_BUFFER_BYTES).max(1) as u32;
+                let _budget_permit = match sched_w
+                    .inflight_budget
+                    .clone()
+                    .acquire_many_owned(need_permits)
+                    .await
+                {
+                    Ok(p) => p,
+                    Err(_) => break,
+                };
+                let raw_chunk = match item.payload.materialize().await {
+                    Ok(bytes) => bytes,
+                    Err(e) => {
+                        sched_w.set_error(format!("chunk read failed: {e}"));
+                        break;
+                    }
+                };
+
                 let mut frame = if sched_w.crypto.is_encrypting() {
                     flags = flags.with(FrameFlags::ENCRYPTED);
                     let mut header = [0u8; FRAME_HEADER_LEN];
@@ -267,11 +340,11 @@ impl PlexoScheduler {
                         .with_flags(flags);
                     temp.encode_header(&mut header);
                     // Put encrypted payload len into header before AAD binding
-                    let enc_len = item.payload.len()
+                    let enc_len = raw_chunk.len()
                         + railpipe_proto::AEAD_NONCE_LEN
                         + railpipe_proto::AEAD_TAG_LEN;
                     header[14..18].copy_from_slice(&(enc_len as u32).to_le_bytes());
-                    match sched_w.crypto.encrypt(pipe_id, &header, &item.payload) {
+                    match sched_w.crypto.encrypt(pipe_id, &header, &raw_chunk) {
                         Ok(ct) => Frame::new(item.msg_type, item.key.file_id, item.key.chunk_idx, ct)
                             .with_flags(flags),
                         Err(e) => {
@@ -280,13 +353,8 @@ impl PlexoScheduler {
                         }
                     }
                 } else {
-                    Frame::new(
-                        item.msg_type,
-                        item.key.file_id,
-                        item.key.chunk_idx,
-                        (*item.payload).clone(),
-                    )
-                    .with_flags(flags)
+                    Frame::new(item.msg_type, item.key.file_id, item.key.chunk_idx, raw_chunk)
+                        .with_flags(flags)
                 };
 
                 let wire_len = frame.wire_len();
@@ -311,8 +379,10 @@ impl PlexoScheduler {
                         }
                     }
                 }
-                // Explicitly drop frame payload promptly
+                // Explicitly drop frame payload & budget permit promptly
                 frame.payload.clear();
+                drop(frame);
+                drop(_budget_permit);
             }
         });
 

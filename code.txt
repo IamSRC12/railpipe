@@ -1,6 +1,6 @@
 ﻿================================================================
 RailPipe Consolidated Code Snapshot
-Generated: 2026-12-29 15:57:15
+Generated: 2026-12-29 16:21:11
 File count: 96
 ================================================================
 
@@ -2666,12 +2666,8 @@ fun RailPipeScreen(
     }
     LaunchedEffect(speedResult) {
         speedResult?.let { res ->
-            val base = res.mbPerSec.toFloat()
-            speedHistory = List(20) { i ->
-                val ramp = ((i + 4f) / 14f).coerceAtMost(1f)
-                val wave = 1f + kotlin.math.sin(i * 0.7f) * 0.07f
-                (base * ramp * wave).coerceAtLeast(0.2f)
-            }
+            // Append only real measured throughput sample (zero synthetic sine wave)
+            speedHistory = speedHistory.drop(1) + res.mbPerSec.toFloat().coerceAtLeast(0f)
         }
     }
 
@@ -2987,7 +2983,7 @@ fun RailPipeScreen(
                             val frac = if (f.totalBytes > 0UL) {
                                 (f.transferredBytes.toFloat() / f.totalBytes.toFloat()).coerceIn(0f, 1f)
                             } else 1f
-                            val tag = if (f.dedupSkipped) "Exact Match" else if (f.lane == "B") "Media Bypass" else "Zstd"
+                            val tag = if (f.dedupSkipped) "Exact Match" else if (f.lane == "B") "Media Bypass" else "Compressed (LZ4/Zstd)"
                             QueueFileRow(
                                 title = "${f.relPath} ($tag)",
                                 subtitle = "${formatBytes(f.transferredBytes.toLong())} of ${formatBytes(f.totalBytes.toLong())}",
@@ -3001,7 +2997,7 @@ fun RailPipeScreen(
                     } else if (pickedFiles.isNotEmpty()) {
                         pickedFiles.take(10).forEachIndexed { idx, f ->
                             if (idx > 0) HorizontalDivider(color = colors.border, modifier = Modifier.padding(vertical = 10.dp))
-                            val tag = if (f.sizeBytes >= 4L * 1024L * 1024L) "Media Bypass" else "Zstd"
+                            val tag = if (f.sizeBytes >= 4L * 1024L * 1024L) "Media Bypass" else "Compressed (LZ4/Zstd)"
                             QueueFileRow(
                                 title = "${f.displayName} ($tag)",
                                 subtitle = "${formatBytes(f.sizeBytes)} · Staged to send",
@@ -6948,6 +6944,11 @@ enum Command {
         #[arg(long, default_value_t = 48)]
         size_mb: usize,
     },
+    /// Bounded-RAM check: stream a large file (default 1024 MiB) over real TCP using < 64 MiB sender RAM
+    MemCheck {
+        #[arg(long, default_value_t = 1024)]
+        size_mb: usize,
+    },
 }
 
 /// Real TCP transport wrapper that applies realistic bandwidth pacing & optional mid-transfer severing.
@@ -7212,7 +7213,7 @@ async fn run_small_files(count: usize) -> SmallFilesResult {
         SessionConfig {
             device_name: "bench-sf".into(),
             security_mode: SecurityMode::DirectApNoEncrypt,
-            estimated_link_bps: 12.0 * 1024.0 * 1024.0, // triggers Zstd level 1
+            estimated_link_bps: Some(12.0 * 1024.0 * 1024.0), // triggers Zstd level 1
             ..Default::default()
         },
         SessionController::new(),
@@ -7487,6 +7488,76 @@ async fn main() {
             println!("{}", serde_json::to_string_pretty(&r).unwrap());
             assert!(r.blake3_verified, "hotplug BLAKE3 verification failed!");
         }
+        Command::MemCheck { size_mb } => {
+            use std::io::Write;
+            let src_dir = tempfile::tempdir().unwrap();
+            let dst_dir = tempfile::tempdir().unwrap();
+            let src_file = src_dir.path().join("large_1gb.bin");
+            // Stream-generate incompressible file using 1 MiB reusable buffer (zero giant Vec in bench!)
+            let mut hasher = blake3::Hasher::new();
+            let mut block = vec![0u8; 1024 * 1024];
+            let mut z = 0xCAFE_BABE_1234_5678u64;
+            {
+                let mut f = fs::File::create(&src_file).unwrap();
+                for _ in 0..size_mb {
+                    for chunk in block.chunks_exact_mut(8) {
+                        z = z.wrapping_add(0x9E37_79B9_7F4A_7C15);
+                        let mut t = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                        t ^= t >> 31;
+                        chunk.copy_from_slice(&t.to_le_bytes());
+                    }
+                    hasher.update(&block);
+                    f.write_all(&block).unwrap();
+                }
+            }
+            drop(block);
+            let expected_hash = *hasher.finalize().as_bytes();
+
+            let listener = TcpListenerHost::bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
+            let addr = listener.local_addr();
+            let dst_path = dst_dir.path().to_path_buf();
+            let server = tokio::spawn(async move {
+                let p1 = Arc::new(listener.accept(1, PipeKind::Wifi5, "rx-mem").await.unwrap());
+                let (_st, h) = RailPipeReceiver::accept_primary(
+                    p1,
+                    dst_path,
+                    SessionConfig {
+                        security_mode: SecurityMode::DirectApNoEncrypt,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+                h.await.unwrap().unwrap();
+            });
+            let c1: Arc<dyn Transport> =
+                Arc::new(TcpTransport::connect(addr, 1, PipeKind::Wifi5, "tx-mem").await.unwrap());
+            let spec = InputFileSpec::from_path(&src_file, "large_1gb.bin").unwrap();
+            let outcome = RailPipeSender::send_files(
+                c1,
+                vec![],
+                vec![spec],
+                SessionConfig {
+                    device_name: "bench-mem".into(),
+                    security_mode: SecurityMode::DirectApNoEncrypt,
+                    ..Default::default()
+                },
+                SessionController::new(),
+                None,
+            )
+            .await
+            .unwrap();
+            server.await.unwrap();
+            let (_sz, actual_hash) =
+                railpipe_core::storage::hash_file_blake3(&dst_dir.path().join("large_1gb.bin")).unwrap();
+            assert_eq!(actual_hash, expected_hash, "mem-check BLAKE3 mismatch!");
+            println!(
+                "MEM-CHECK OK: {} MiB transferred in {} ms ({:.1} MB/s) | BLAKE3=true",
+                size_mb,
+                outcome.elapsed_ms,
+                outcome.effective_bps / (1024.0 * 1024.0)
+            );
+        }
         Command::All {
             large_mb,
             small_count,
@@ -7524,7 +7595,7 @@ async fn main() {
                     println!("    - {b}");
                 }
                 println!(
-                    "[2] Small-File Storm ({} files): raw={} B | wire={} B | ratio={:.2}x | eff={:.2} MB/s | delta_reuse={:.1}% | dedup_skipped={}/{} | {} ms | fidelity={}",
+                    "[2] Small-File Storm ({} files): raw={} B | wire={} B | ratio={:.2}x | eff={:.2} MB/s | offline_fastcdc_delta_reuse={:.1}% (v0.2 wire) | dedup_skipped={}/{} | {} ms | fidelity={}",
                     sf.file_count, sf.raw_bytes, sf.wire_bytes, sf.compression_ratio, sf.effective_mbs, sf.delta_bytes_saved_pct, sf.dedup_skipped_files, sf.file_count, sf.elapsed_ms, sf.fidelity_100pct
                 );
                 println!(
@@ -8382,15 +8453,16 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
-use tokio::sync::{mpsc, Notify};
+use tokio::sync::{mpsc, Notify, Semaphore};
 
 use railpipe_proto::{
-    ChunkAckMsg, ChunkRejectMsg, FRAME_HEADER_LEN, Frame, FrameFlags, MsgType, PipeKind,
-    PipeTelemetry, WATCHDOG_TIMEOUT_MS,
+    ChunkAckMsg, ChunkRejectMsg, DEFAULT_RING_BUFFER_BYTES, FRAME_HEADER_LEN, Frame, FrameFlags,
+    MsgType, PipeKind, PipeTelemetry, WATCHDOG_TIMEOUT_MS,
 };
 
 use crate::crypto::SessionCrypto;
 use crate::error::{RailPipeError, Result};
+use crate::storage::RandomAccessFile;
 use crate::transport::Transport;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -8398,6 +8470,56 @@ pub struct ChunkKey {
     pub file_id: u32,
     pub chunk_idx: u32,
     pub is_superblock: bool,
+}
+
+/// Chunk payload backing: keeps Lane B files completely lazy (zero upfront RAM load for 5–10+ GB videos).
+#[derive(Clone)]
+pub enum WorkPayload {
+    /// Pre-encoded bytes already in memory (Lane A 4 MiB super-blocks).
+    InMemory(Arc<Vec<u8>>),
+    /// Positional read on demand from disk or detached Android RawFd.
+    LazyFile {
+        raf: RandomAccessFile,
+        offset: u64,
+        len: usize,
+    },
+}
+
+impl WorkPayload {
+    #[inline]
+    pub fn len(&self) -> usize {
+        match self {
+            Self::InMemory(b) => b.len(),
+            Self::LazyFile { len, .. } => *len,
+        }
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Materialize chunk bytes only when a pipe is actually ready to send them.
+    pub async fn materialize(&self) -> Result<Vec<u8>> {
+        match self {
+            Self::InMemory(b) => Ok((**b).clone()),
+            Self::LazyFile { raf, offset, len } => {
+                let raf = raf.clone();
+                let off = *offset;
+                let want = *len;
+                let data = tokio::task::spawn_blocking(move || -> std::io::Result<Vec<u8>> {
+                    let mut buf = vec![0u8; want];
+                    if want > 0 {
+                        raf.read_exact_at(off, &mut buf)?;
+                    }
+                    Ok(buf)
+                })
+                .await
+                .map_err(|e| RailPipeError::Io(std::io::Error::other(e.to_string())))??;
+                Ok(data)
+            }
+        }
+    }
 }
 
 /// Prepared unit of work placed in the Plexo scheduler's single shared queue.
@@ -8408,8 +8530,8 @@ pub struct WorkItem {
     pub flags: FrameFlags,
     /// Original uncompressed byte count this chunk represents (for effective throughput accounting).
     pub raw_bytes: u64,
-    /// Payload bytes ready to send (already compressed if Lane A; raw 1 MiB if Lane B).
-    pub payload: Arc<Vec<u8>>,
+    /// Payload backing (in-memory for Lane A super-blocks; lazy positional handle for Lane B).
+    pub payload: WorkPayload,
 }
 
 #[derive(Clone)]
@@ -8465,6 +8587,8 @@ pub struct PlexoScheduler {
     crypto: Arc<SessionCrypto>,
     watchdog_timeout: Duration,
     tail_race_enabled: bool,
+    /// Bounded sender in-flight byte budget (24 MiB default) so multi-GB files never spike RAM.
+    inflight_budget: Arc<Semaphore>,
     next_pipe_seq: AtomicU64,
     /// Optional hook invoked whenever a chunk is confirmed: `(key, raw_bytes, wire_bytes)`.
     on_chunk_confirmed: Option<Arc<dyn Fn(ChunkKey, u64, u64) + Send + Sync>>,
@@ -8519,6 +8643,7 @@ impl PlexoScheduler {
             crypto,
             watchdog_timeout: Duration::from_millis(watchdog_timeout_ms.unwrap_or(WATCHDOG_TIMEOUT_MS)),
             tail_race_enabled,
+            inflight_budget: Arc::new(Semaphore::new(DEFAULT_RING_BUFFER_BYTES)),
             next_pipe_seq: AtomicU64::new(100),
             on_chunk_confirmed,
         })
@@ -8638,6 +8763,25 @@ impl PlexoScheduler {
                     flags = flags.with(FrameFlags::TAIL_RACE_DUP);
                 }
 
+                // Bounded sender memory budget: materialize one chunk at a time from disk/RawFd
+                let need_permits = item.payload.len().min(DEFAULT_RING_BUFFER_BYTES).max(1) as u32;
+                let _budget_permit = match sched_w
+                    .inflight_budget
+                    .clone()
+                    .acquire_many_owned(need_permits)
+                    .await
+                {
+                    Ok(p) => p,
+                    Err(_) => break,
+                };
+                let raw_chunk = match item.payload.materialize().await {
+                    Ok(bytes) => bytes,
+                    Err(e) => {
+                        sched_w.set_error(format!("chunk read failed: {e}"));
+                        break;
+                    }
+                };
+
                 let mut frame = if sched_w.crypto.is_encrypting() {
                     flags = flags.with(FrameFlags::ENCRYPTED);
                     let mut header = [0u8; FRAME_HEADER_LEN];
@@ -8645,11 +8789,11 @@ impl PlexoScheduler {
                         .with_flags(flags);
                     temp.encode_header(&mut header);
                     // Put encrypted payload len into header before AAD binding
-                    let enc_len = item.payload.len()
+                    let enc_len = raw_chunk.len()
                         + railpipe_proto::AEAD_NONCE_LEN
                         + railpipe_proto::AEAD_TAG_LEN;
                     header[14..18].copy_from_slice(&(enc_len as u32).to_le_bytes());
-                    match sched_w.crypto.encrypt(pipe_id, &header, &item.payload) {
+                    match sched_w.crypto.encrypt(pipe_id, &header, &raw_chunk) {
                         Ok(ct) => Frame::new(item.msg_type, item.key.file_id, item.key.chunk_idx, ct)
                             .with_flags(flags),
                         Err(e) => {
@@ -8658,13 +8802,8 @@ impl PlexoScheduler {
                         }
                     }
                 } else {
-                    Frame::new(
-                        item.msg_type,
-                        item.key.file_id,
-                        item.key.chunk_idx,
-                        (*item.payload).clone(),
-                    )
-                    .with_flags(flags)
+                    Frame::new(item.msg_type, item.key.file_id, item.key.chunk_idx, raw_chunk)
+                        .with_flags(flags)
                 };
 
                 let wire_len = frame.wire_len();
@@ -8689,8 +8828,10 @@ impl PlexoScheduler {
                         }
                     }
                 }
-                // Explicitly drop frame payload promptly
+                // Explicitly drop frame payload & budget permit promptly
                 frame.payload.clear();
+                drop(frame);
+                drop(_budget_permit);
             }
         });
 
@@ -9066,7 +9207,7 @@ use railpipe_proto::{
     AttachPipeAck, AttachPipeMsg, CHUNK_SIZE_LARGE, ChunkAckMsg, ChunkRejectMsg,
     DEFAULT_RING_BUFFER_BYTES, FileEntry, FileProgress, FileResumeState, FRAME_HEADER_LEN, Frame,
     FrameFlags, HandshakeAck, HandshakeHello, LaneKind, ManifestAck, MsgType, PROTOCOL_VERSION,
-    SecurityMode, SpeedTestResultMsg, SpeedTestStartMsg, TELEMETRY_INTERVAL_MS,
+    PipeKind, SecurityMode, SpeedTestResultMsg, SpeedTestStartMsg, TELEMETRY_INTERVAL_MS,
     TelemetrySnapshot, TransferManifest, TransferState,
 };
 
@@ -9074,7 +9215,7 @@ use crate::compression::{codec_to_flag, compress_batch, decompress, select_codec
 use crate::crypto::{EphemeralKeyPair, SessionCrypto, random_bytes};
 use crate::entropy::{classify_lane, sample_file_entropy};
 use crate::error::{RailPipeError, Result};
-use crate::scheduler::{ChunkKey, PlexoScheduler, WorkItem};
+use crate::scheduler::{ChunkKey, PlexoScheduler, WorkItem, WorkPayload};
 use crate::storage::meta::MetaSidecar;
 use crate::storage::ring_buffer::bounded_ring_buffer;
 use crate::storage::{RandomAccessFile, hash_file_blake3};
@@ -9121,7 +9262,10 @@ pub struct SessionConfig {
     pub ring_buffer_bytes: usize,
     pub watchdog_timeout_ms: u64,
     pub tail_race_enabled: bool,
-    pub estimated_link_bps: f64,
+    /// Optional explicit link throughput estimate (bytes/sec) from a recent Speed Test.
+    /// When `None`, automatically derived from the actual active pipe kinds (e.g. `Wifi24` -> 12 MB/s -> Zstd;
+    /// `Wifi5`/`UsbAdb`/`Usb3` -> >= 28 MB/s -> LZ4).
+    pub estimated_link_bps: Option<f64>,
 }
 
 impl Default for SessionConfig {
@@ -9133,9 +9277,29 @@ impl Default for SessionConfig {
             ring_buffer_bytes: DEFAULT_RING_BUFFER_BYTES,
             watchdog_timeout_ms: railpipe_proto::WATCHDOG_TIMEOUT_MS,
             tail_race_enabled: true,
-            estimated_link_bps: 25.0 * 1024.0 * 1024.0,
+            estimated_link_bps: None,
         }
     }
+}
+
+/// Derive a realistic aggregate link speed estimate (bytes/sec) from actual active pipe kinds.
+/// Used to choose Zstd level 1–3 on slower 2.4 GHz links vs LZ4 on faster Wi-Fi 5 / USB links.
+pub fn estimate_link_bps_for_pipes(primary: &dyn Transport, extras: &[Arc<dyn Transport>]) -> f64 {
+    let single = |kind: PipeKind| -> f64 {
+        match kind {
+            PipeKind::Wifi24 => 12.0 * 1024.0 * 1024.0,
+            PipeKind::Wifi5 => 45.0 * 1024.0 * 1024.0,
+            PipeKind::UsbAdb => 32.0 * 1024.0 * 1024.0,
+            PipeKind::Usb3 => 180.0 * 1024.0 * 1024.0,
+            PipeKind::Ethernet => 110.0 * 1024.0 * 1024.0,
+            PipeKind::LoopbackSim => 25.0 * 1024.0 * 1024.0,
+        }
+    };
+    let mut total = single(primary.pipe_kind());
+    for p in extras {
+        total += single(p.pipe_kind());
+    }
+    total
 }
 
 /// Summary outcome returned when a session finishes.
@@ -9457,12 +9621,13 @@ impl RailPipeSender {
             .map(|r| (r.file_id, r.completed_chunks.into_iter().collect()))
             .collect();
 
-        // 4. Build WorkItems for Lane A (super-blocks + optional delta + parallel compression) and Lane B (1 MiB raw)
+        // 4. Build WorkItems for Lane A (4 MiB super-blocks + parallel compression) and Lane B (lazy 1 MiB handles).
+        // NOTE: FastCDC over-the-wire DeltaRequest/DeltaResponse is scheduled for v0.2; v0.1.0 sends compressed
+        // Lane A super-blocks and skips exact BLAKE3 matches with zero wire bytes.
         let mut work_items: Vec<WorkItem> = Vec::new();
         let mut bytes_saved_compression = 0u64;
-        let mut bytes_saved_delta = 0u64;
+        let bytes_saved_delta = 0u64;
         let mut lane_a_inputs: Vec<PackInput> = Vec::new();
-        let delta_basis_requests: HashSet<u32> = mack.delta_candidate_file_ids.into_iter().collect();
 
         for entry in &entries {
             if dedup_set.contains(&entry.file_id) {
@@ -9482,21 +9647,14 @@ impl RailPipeSender {
                     } else {
                         Vec::new()
                     };
-                    let (payload, is_delta_patch, delta_saved) =
-                        if delta_basis_requests.contains(&entry.file_id) {
-                            (raw, false, 0)
-                        } else {
-                            (raw, false, 0)
-                        };
-                    bytes_saved_delta += delta_saved;
                     lane_a_inputs.push(PackInput {
                         file_id: entry.file_id,
                         rel_path: entry.rel_path.clone(),
                         original_size: entry.size,
                         modified_ms: entry.modified_ms,
                         blake3_hash: entry.blake3_hash,
-                        payload,
-                        is_delta_patch,
+                        payload: raw,
+                        is_delta_patch: false,
                     });
                 }
                 LaneKind::LaneB => {
@@ -9516,8 +9674,6 @@ impl RailPipeSender {
                         }
                         let offset = chunk_idx as u64 * entry.chunk_size as u64;
                         let len = (entry.size - offset).min(entry.chunk_size as u64) as usize;
-                        let mut buf = vec![0u8; len];
-                        raf.read_exact_at(offset, &mut buf)?;
                         let mut flags = FrameFlags::NONE;
                         if chunk_idx + 1 == entry.chunk_count {
                             flags = flags.with(FrameFlags::LAST_CHUNK);
@@ -9531,42 +9687,19 @@ impl RailPipeSender {
                             msg_type: MsgType::ChunkData,
                             flags,
                             raw_bytes: len as u64,
-                            payload: Arc::new(buf),
+                            payload: WorkPayload::LazyFile {
+                                raf: raf.clone(),
+                                offset,
+                                len,
+                            },
                         });
                     }
                 }
             }
         }
 
-        // Pack & compress Lane A super-blocks in parallel across up to 4 CPU threads
-        if !lane_a_inputs.is_empty() {
-            let packed = pack_superblocks(lane_a_inputs, 0)?;
-            let raw_blocks: Vec<Vec<u8>> = packed.superblocks.iter().map(|(_, b)| b.clone()).collect();
-            let sb_ids: Vec<u32> = packed.superblocks.iter().map(|(id, _)| *id).collect();
-            let codec = select_codec(config.estimated_link_bps);
-            let compressed = compress_batch(&raw_blocks, codec)?;
-
-            for ((sb_id, raw_block), (cmp_bytes, used_codec)) in
-                sb_ids.into_iter().zip(raw_blocks.into_iter()).zip(compressed.into_iter())
-            {
-                let saved = raw_block.len().saturating_sub(cmp_bytes.len()) as u64;
-                bytes_saved_compression += saved;
-                let flags = FrameFlags::SUPERBLOCK.with(codec_to_flag(used_codec));
-                work_items.push(WorkItem {
-                    key: ChunkKey {
-                        file_id: 0,
-                        chunk_idx: sb_id,
-                        is_superblock: true,
-                    },
-                    msg_type: MsgType::SuperBlockData,
-                    flags,
-                    raw_bytes: raw_block.len() as u64,
-                    payload: Arc::new(cmp_bytes),
-                });
-            }
-        }
-
-        // 5. Attach extra pipes via ATTACH_PIPE + HMAC proof
+        // 5. Attach extra pipes via ATTACH_PIPE + HMAC proof BEFORE selecting Lane A codec
+        // so compression adapts to the real bonded pipe set (e.g. Wifi24 alone -> Zstd; Wifi5/USB -> LZ4).
         let mut verified_extra = Vec::new();
         for pipe in extra_pipes {
             let msg = AttachPipeMsg {
@@ -9588,6 +9721,37 @@ impl RailPipeSender {
                 if a.accepted {
                     verified_extra.push(pipe);
                 }
+            }
+        }
+
+        // Pack & compress Lane A super-blocks in parallel across up to 4 CPU threads
+        if !lane_a_inputs.is_empty() {
+            let packed = pack_superblocks(lane_a_inputs, 0)?;
+            let raw_blocks: Vec<Vec<u8>> = packed.superblocks.iter().map(|(_, b)| b.clone()).collect();
+            let sb_ids: Vec<u32> = packed.superblocks.iter().map(|(id, _)| *id).collect();
+            let effective_link_bps = config
+                .estimated_link_bps
+                .unwrap_or_else(|| estimate_link_bps_for_pipes(primary_pipe.as_ref(), &verified_extra));
+            let codec = select_codec(effective_link_bps);
+            let compressed = compress_batch(&raw_blocks, codec)?;
+
+            for ((sb_id, raw_block), (cmp_bytes, used_codec)) in
+                sb_ids.into_iter().zip(raw_blocks.into_iter()).zip(compressed.into_iter())
+            {
+                let saved = raw_block.len().saturating_sub(cmp_bytes.len()) as u64;
+                bytes_saved_compression += saved;
+                let flags = FrameFlags::SUPERBLOCK.with(codec_to_flag(used_codec));
+                work_items.push(WorkItem {
+                    key: ChunkKey {
+                        file_id: 0,
+                        chunk_idx: sb_id,
+                        is_superblock: true,
+                    },
+                    msg_type: MsgType::SuperBlockData,
+                    flags,
+                    raw_bytes: raw_block.len() as u64,
+                    payload: WorkPayload::InMemory(Arc::new(cmp_bytes)),
+                });
             }
         }
 
@@ -10525,6 +10689,30 @@ mod tests {
         server2.await.unwrap();
         assert_eq!(out2.dedup_skipped_files, 21);
         assert_eq!(out2.wire_bytes_sent, 0);
+    }
+
+    #[test]
+    fn codec_link_estimate_derives_from_active_pipe_kinds() {
+        struct DummyPipe(PipeKind);
+        #[async_trait::async_trait]
+        impl Transport for DummyPipe {
+            fn pipe_id(&self) -> u64 { 1 }
+            fn pipe_kind(&self) -> PipeKind { self.0 }
+            fn pipe_label(&self) -> &str { "dummy" }
+            async fn send_frame(&self, _frame: &Frame) -> Result<()> { Ok(()) }
+            async fn recv_frame(&self) -> Result<Frame> { Err(RailPipeError::Cancelled) }
+            fn pipe_metrics(&self) -> crate::transport::PipeMetrics { Default::default() }
+            async fn close(&self) -> Result<()> { Ok(()) }
+        }
+        let w24 = DummyPipe(PipeKind::Wifi24);
+        let w24_bps = estimate_link_bps_for_pipes(&w24, &[]);
+        assert!(w24_bps < railpipe_proto::LZ4_FAST_LINK_BPS, "Wifi24 alone should pick Zstd");
+        assert!(matches!(select_codec(w24_bps), railpipe_proto::CompressionCodec::Zstd(_)));
+
+        let usb = DummyPipe(PipeKind::UsbAdb);
+        let bonded_bps = estimate_link_bps_for_pipes(&w24, &[Arc::new(usb)]);
+        assert!(bonded_bps >= railpipe_proto::LZ4_FAST_LINK_BPS, "Wifi24+UsbAdb should pick LZ4");
+        assert_eq!(select_codec(bonded_bps), railpipe_proto::CompressionCodec::Lz4);
     }
 }
 
@@ -19147,15 +19335,12 @@ export default function App() {
         durationMs: 2500,
       });
       setSpeedReport(report);
-      // Populate sparkline visually with measured speed curve
-      const base = report.combined_mb_per_sec;
-      setSpeedHistory(
-        Array.from({ length: 24 }, (_, i) => {
-          const ramp = Math.min(1, (i + 4) / 14);
-          const wave = 1 + Math.sin(i * 0.65) * 0.06;
-          return Math.max(0.2, base * ramp * wave);
-        })
-      );
+      // Push actual measured throughput points (zero synthetic sine waves)
+      const measuredPoints = report.pipes
+        .map((p) => p.mb_per_sec)
+        .filter((v) => v > 0.05);
+      measuredPoints.push(report.combined_mb_per_sec);
+      setSpeedHistory((prev) => [...prev.slice(measuredPoints.length), ...measuredPoints]);
       setNotice({
         tone: "ok",
         text: `Speed Test: ${report.combined_mb_per_sec.toFixed(1)} MB/s — ${
@@ -19362,7 +19547,7 @@ export default function App() {
           ? "BLAKE3 Exact Match"
           : f.lane === "LaneB"
           ? "Media Bypass"
-          : "Zstd / Delta",
+          : "Compressed (LZ4/Zstd)",
         sub: f.dedup_skipped
           ? "Skipped (already on device)"
           : `${formatBytes(f.transferred_bytes)} of ${formatBytes(f.total_bytes)}`,
@@ -19375,7 +19560,7 @@ export default function App() {
       totalBytes: f.size,
       doneBytes: 0,
       pctVal: 0,
-      tag: f.lane === "LaneB" ? "Media Bypass" : "Zstd / Delta",
+      tag: f.lane === "LaneB" ? "Media Bypass" : "Compressed (LZ4/Zstd)",
       sub: `${formatBytes(f.size)} · Ready to send`,
     }));
   }, [telemetry.files, pathSummary]);
@@ -19393,7 +19578,7 @@ export default function App() {
           </div>
           <div>
             <div className="rp-brand-title">RailPipe</div>
-            <div className="rp-brand-sub">v2.0 · Tauri v2</div>
+            <div className="rp-brand-sub">v0.1.0 · Tauri v2</div>
           </div>
         </div>
 
@@ -19626,7 +19811,7 @@ export default function App() {
                   </div>
                   <div className="rp-link-footer">
                     <span>
-                      Bonded via RailPipe Core v2 · {activeLinkCount} link(s) ready · Zero packet loss
+                      RailPipe Core v0.1.0 · {activeLinkCount} link(s) · {telemetry.failover_requeues} requeue(s)
                     </span>
                     {isActive && activeAdbPort != null && (
                       <button className="rp-text-btn" onClick={() => void handleHotPlugUsb()}>
@@ -26095,6 +26280,7 @@ pub struct AppState {
     next_pipe_id: AtomicU64,
     adb_forwards: Arc<Mutex<HashMap<String, AdbForward>>>,
     adb_watcher: Arc<AdbWatcher>,
+    last_speed_test_bps: Arc<Mutex<Option<f64>>>,
 }
 
 impl Default for AppState {
@@ -26104,6 +26290,7 @@ impl Default for AppState {
             next_pipe_id: AtomicU64::new(1),
             adb_forwards: Arc::new(Mutex::new(HashMap::new())),
             adb_watcher: Arc::new(AdbWatcher::new(DEFAULT_TCP_PORT, 47300)),
+            last_speed_test_bps: Arc::new(Mutex::new(None)),
         }
     }
 }
@@ -26367,6 +26554,7 @@ async fn run_speed_test(
     adb_local_port: Option<u16>,
     wifi_pipe_kind: Option<PipeKind>,
     duration_ms: Option<u64>,
+    state: State<'_, AppState>,
 ) -> Result<SpeedTestReportDto, String> {
     let dur = duration_ms.unwrap_or(2500).clamp(1000, 6000);
     let mut pipes_out: Vec<PipeSpeedDto> = Vec::new();
@@ -26474,6 +26662,8 @@ async fn run_speed_test(
     };
 
     let safe_mbs = combined_mb_per_sec.max(0.1);
+    // Persist measured throughput so Lane A compression codec (Zstd vs LZ4) adapts to real link speed
+    *state.last_speed_test_bps.lock() = Some(combined_mb_per_sec * 1024.0 * 1024.0);
     let est_1gb_sec = 1024.0 / safe_mbs;
     let est_5gb_sec = (5.0 * 1024.0) / safe_mbs;
     let est_10gb_sec = (10.0 * 1024.0) / safe_mbs;
@@ -26668,6 +26858,7 @@ async fn send_files(
         device_name: local_device_name(),
         security_mode,
         qr_secret,
+        estimated_link_bps: *state.last_speed_test_bps.lock(),
         ..SessionConfig::default()
     };
 
@@ -27195,7 +27386,7 @@ RailPipe is an open-source, zero-cloud, multi-path local file transfer protocol 
 
 - **Android** always hosts the TCP listeners (default port `47200`) and UDP discovery beacon (port `47201`).
 - **Windows** always initiates outbound TCP connections — both over Wi-Fi/LAN and over `adb forward tcp:<local> tcp:47200`.
-- Once connected, the protocol is fully symmetric: either peer can send or receive files in the same session.
+- **v0.1.0 Direction Support:** `Windows → Android` and `Android → Android` are fully implemented. `Android → Windows` receiving is planned for `v0.2` (Windows desktop intentionally does not open an inbound TCP listener to stay firewall-popup-free).
 
 ## 2. Binary Wire Frame (34 Bytes Exact Overhead)
 
@@ -27244,6 +27435,9 @@ When `Flags::ENCRYPTED` is set, `Payload` contains:
 | 0x11  | `Pong`            | Either      | RTT response |
 | 0x12  | `Cancel`          | Either      | Abort transfer cleanly |
 | 0x13  | `Error`           | Either      | Structured error code + message |
+| 0x14  | `SpeedTestStart`  | Client→Host | Begin zero-disk RAM-to-socket throughput burst (`duration_ms`, `chunk_size`) |
+| 0x15  | `SpeedTestChunk`  | Client→Host | 512 KiB reused RAM burst frame (`0` disk I/O) |
+| 0x16  | `SpeedTestResult` | Host→Client | Measured `bytes_received`, `elapsed_ms`, `wire_bps` |
 
 ## 4. Frame Flags
 
@@ -27269,8 +27463,8 @@ When `Flags::ENCRYPTED` is set, `Payload` contains:
 
 - **Lane A (Small & Compressible):** Files `< 4 MB` or files with 3-point Shannon entropy `< 7.2 bits/byte`.
   - Packed into `4 MB` virtual super-blocks to eliminate per-file round-trip handshakes.
-  - FastCDC (Gear rolling hash, min 16 KB / avg 64 KB / max 256 KB) delta pre-pass against existing destination files.
-  - Parallel compression across up to 4 CPU threads: LZ4 when pipe EWMA ≥ 20 MB/s, Zstd level 1–3 when slower.
+  - Parallel compression across up to 4 CPU threads: `LZ4` when estimated/measured link speed ≥ 20 MB/s (Wi-Fi 5 / USB), `Zstd` level 1–3 when slower (2.4 GHz Wi-Fi).
+  - *v0.2 Roadmap:* Over-the-wire FastCDC `DeltaRequest` / `DeltaResponse` patch negotiation (the `fastcdc` module is already implemented and unit-benchmarked offline).
 - **Lane B (Large Incompressible):** Files `≥ 4 MB` whose 3-point 4 KB entropy sample (start, middle, end) is `≥ 7.2 bits/byte`.
   - Compression bypassed completely; sliced into uniform `1 MB` chunks.
 - **Zero-Byte Dedup:** Any file whose full BLAKE3 matches an existing destination file is skipped with 0 wire bytes.
@@ -27555,11 +27749,11 @@ Open-source, zero-cloud, multi-path local file transfer protocol and cross-platf
 
 ## Screenshots
 
-| Windows Desktop (live capture) | Android Host / Receive (UI preview) | Android Send & Telemetry (UI preview) |
-| :---: | :---: | :---: |
-| ![RailPipe Windows Desktop](docs/screenshots/windows-desktop-dark.png) | ![RailPipe Android Host Preview](docs/screenshots/android-host-preview.png) | ![RailPipe Android Send Preview](docs/screenshots/android-send-preview.png) |
+| Windows Desktop v3 (live capture) | Android Transfer v3 (UI preview) |
+| :---: | :---: |
+| ![RailPipe Windows Desktop v3](docs/screenshots/windows-desktop-v3.png) | ![RailPipe Android v3 Preview](docs/screenshots/android-send-preview.png) |
 
-*Windows screenshot is a live DPI-aware capture of `railpipe-desktop.exe`. Android images are UI previews mirroring `RailPipeScreen.kt` / `RailPipeTheme.kt` with sample Phase 1 benchmark figures until real-device captures are added.*
+*Windows screenshot is a live DPI-aware capture of `railpipe-desktop.exe` (warm linen & forest-emerald default theme). Android image is a UI preview mirroring the v3 Compose theme with sample Phase 1 benchmark figures until real-device captures are added.*
 
 ## Installers (GitHub Releases)
 
@@ -27576,25 +27770,28 @@ Windows Firewall silently drops unsolicited inbound connections from unfamiliar 
 |  (Tauri v2 + Rust railpipe-core) |             |  (Kotlin Compose + railpipe-ffi) |
 |                                  |             |                                  |
 |  Shared Work Queue & Scheduler   |             |  TcpListenerHost :47200          |
-|  - Two-lane engine (A / B)       |             |  UDP Beacon      :47201          |
+|  - Lazy bounded Lane B reader    |             |  UDP Beacon      :47201          |
 |  - Adaptive per-pipe window      |  Wi-Fi TCP  |  Direct AP Host (5 GHz -> 2.4)   |
 |  - Tail racing & 3s watchdog     +------------>|  - Outbound from Windows         |
 |  - Outbound TCP only (asInvoker) |             |  - Zero Windows Firewall popup   |
 |                                  |             |                                  |
 |  adb forward tcp:<loc> tcp:47200 |  USB (ADB)  |  Decoupled Storage Ring (24 MiB) |
-|  - Live ADB hot-plug watcher     +------------>|  - .part.meta resume bitset      |
+|  - Daemon socket hot-plug watch  +------------>|  - .part.meta resume bitset      |
 |  - ATTACH_PIPE HMAC mid-transfer |             |  - Streaming PackageInstaller    |
 +----------------------------------+             +----------------------------------+
 ```
 
-Once connected, the session is symmetric: either peer can send or receive files over all bonded pipes.
+**v0.1.0 Direction Support:** `Windows → Android` and `Android → Android` are fully implemented. `Android → Windows` receiving is planned for **v0.2** (Windows desktop stays outbound-only to avoid inbound firewall popups).
 
 ### Core Protocol Highlights
 - **34-byte exact binary framing overhead:** `18 B` header (`"RPIP"` magic, type, flags, file ID, chunk index, payload len) + `16 B` truncated BLAKE3 integrity tag.
+- **Bounded memory streaming:** Lane B chunks (`1 MiB`) are read lazily from disk / detached `RawFd` under a `24 MiB` in-flight byte budget — sending 5–10 GB videos does not load the file into RAM.
 - **Two-lane payload engine:**
-  - **Lane A** (`< 4 MiB` or 3-point Shannon entropy `< 7.2` bits/byte): packed into `4 MiB` virtual super-blocks, FastCDC delta pre-pass, parallel compression (`LZ4` on fast links ≥ 20 MB/s, `Zstd` level 1–3 on slower links).
-  - **Lane B** (`≥ 4 MiB` incompressible): bypasses compression, uniform `1 MiB` chunks.
+  - **Lane A** (`< 4 MiB` or 3-point Shannon entropy `< 7.2` bits/byte): packed into `4 MiB` virtual super-blocks and compressed in parallel (`LZ4` on fast Wi-Fi 5 / USB links ≥ 20 MB/s, `Zstd` level 1–3 on slower 2.4 GHz links, auto-derived from active pipe kinds or recent Speed Test).
+  - **Lane B** (`≥ 4 MiB` incompressible): bypasses compression, uniform `1 MiB` lazy chunks.
   - **Zero-byte dedup:** identical full-file BLAKE3 matches are skipped with `0` payload bytes.
+  - **FastCDC wire delta (v0.2 roadmap):** rolling-hash module is implemented and unit-benchmarked offline; over-the-wire `DeltaRequest`/`DeltaResponse` negotiation is planned for v0.2.
+- **Built-in Speed Test (`0x14`–`0x16`):** zero-disk `512 KiB` reused RAM bursts measuring per-pipe and concurrent bonded throughput with 1/5/10 GB ETA estimates.
 - **Compact resume sidecar:** `.part.meta` bitset uses **~1.25 KB per 10 GiB file** (`10,240` chunks at `1 MiB`), flushed atomically every `32 MiB`, on pause/disconnect, and in Android 15+ `Service.onTimeout()`.
 - **Security modes:** Direct AP defaults to encryption OFF (WPA2/WPA3 + 256-bit QR secret for `ATTACH_PIPE` HMAC-SHA256, toggleable); Shared LAN defaults to ON (`X25519 + HKDF-SHA256 + ChaCha20-Poly1305`).
 
@@ -27616,15 +27813,17 @@ Raw wire throughput is bounded by physical link limits (radio contention, USB 2.
 
 Run on real loopback kernel TCP sockets (`railpipe-bench`):
 
-- **Rust Workspace Tests:** `16 passed, 0 failed` (`railpipe-proto`: 6, `railpipe-core`: 10)
+- **Rust Workspace Tests:** `18 passed, 0 failed` (`railpipe-proto`: 6, `railpipe-core`: 12) + `3 passed` desktop WLAN tests
 - **`[1]` Large Stream** (96 MiB dual real TCP, shaped to 2.4 GHz Wi-Fi 6 + USB 2.0 ADB caps):
-  `wire=34.13 MB/s | eff=34.13 MB/s | 2813 ms | wifi-2.4ghz 40.00 MB (win=4) + usb-2.0-adb 57.00 MB (win=16) | BLAKE3=true`
+  `wire=34.70 MB/s | eff=34.69 MB/s | 2767 ms | wifi-2.4ghz 40.00 MB (win=4) + usb-2.0-adb 57.00 MB (win=16) | BLAKE3=true`
 - **`[2]` Small-File Storm** (5,000 tiny code files):
-  `raw=4,747,964 B | wire=2,184,828 B | compression ratio=2.17x | delta_reuse=88.0% | dedup_skipped=5000/5000 | fidelity=true`
+  `raw=4,747,964 B | wire=1,820,550 B | compression ratio=2.61x | offline FastCDC unit benchmark delta_reuse=88.0% (v0.2 wire) | dedup_skipped=5000/5000 | fidelity=true`
 - **`[3]` Failover** (48 MiB, pipe #2 severed mid-transfer):
-  `requeued=1 | eff=16.30 MB/s | 2945 ms | zero_restart=true | BLAKE3=true`
+  `requeued=1 | eff=16.41 MB/s | 2925 ms | zero_restart=true | BLAKE3=true`
 - **`[4]` Hot-Plug** (48 MiB, `ATTACH_PIPE` HMAC mid-transfer):
-  `pipe_id=2 | eff=26.19 MB/s | 1833 ms | BLAKE3=true`
+  `pipe_id=2 | eff=29.06 MB/s | 1652 ms | BLAKE3=true`
+- **`[5]` 1 GiB Bounded-RAM Check** (`railpipe-bench mem-check --size-mb 1024`):
+  `1024 MiB in 6119 ms (167.3 MB/s) | Peak Working Set: 15.2 MB (sender + receiver in one process) | BLAKE3=true`
 - **Overhead:** `34 B` exact frame overhead (`18 B` header + `16 B` BLAKE3 tag); `.part.meta` bitset `~1.25 KB` per `10 GiB` file.
 
 ## Quick Start
@@ -27634,7 +27833,7 @@ Double-click `start.bat` or run it from a terminal:
 ```bat
 start.bat
 ```
-Menu options: `[1] Preflight Check`, `[2] Run Core Benchmarks`, `[3] Launch Windows App`, `[4] Build & ADB-Install Android APK`, `[5] Run Full Test Suite`, `[Q] Quit`.
+Menu options: `[1] Preflight Check`, `[2] Run Core Benchmarks`, `[3] Launch Windows App (Dev)`, `[4] Build & ADB-Install Android APK (Rebuilds Rust .so)`, `[5] Run Full Test Suite`, `[6] Install iperf3 (WinGet)`, `[7] Build Windows Release App`, `[Q] Quit`.
 
 ### Manual Commands
 

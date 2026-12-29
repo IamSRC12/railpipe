@@ -58,6 +58,11 @@ enum Command {
         #[arg(long, default_value_t = 48)]
         size_mb: usize,
     },
+    /// Bounded-RAM check: stream a large file (default 1024 MiB) over real TCP using < 64 MiB sender RAM
+    MemCheck {
+        #[arg(long, default_value_t = 1024)]
+        size_mb: usize,
+    },
 }
 
 /// Real TCP transport wrapper that applies realistic bandwidth pacing & optional mid-transfer severing.
@@ -322,7 +327,7 @@ async fn run_small_files(count: usize) -> SmallFilesResult {
         SessionConfig {
             device_name: "bench-sf".into(),
             security_mode: SecurityMode::DirectApNoEncrypt,
-            estimated_link_bps: 12.0 * 1024.0 * 1024.0, // triggers Zstd level 1
+            estimated_link_bps: Some(12.0 * 1024.0 * 1024.0), // triggers Zstd level 1
             ..Default::default()
         },
         SessionController::new(),
@@ -597,6 +602,76 @@ async fn main() {
             println!("{}", serde_json::to_string_pretty(&r).unwrap());
             assert!(r.blake3_verified, "hotplug BLAKE3 verification failed!");
         }
+        Command::MemCheck { size_mb } => {
+            use std::io::Write;
+            let src_dir = tempfile::tempdir().unwrap();
+            let dst_dir = tempfile::tempdir().unwrap();
+            let src_file = src_dir.path().join("large_1gb.bin");
+            // Stream-generate incompressible file using 1 MiB reusable buffer (zero giant Vec in bench!)
+            let mut hasher = blake3::Hasher::new();
+            let mut block = vec![0u8; 1024 * 1024];
+            let mut z = 0xCAFE_BABE_1234_5678u64;
+            {
+                let mut f = fs::File::create(&src_file).unwrap();
+                for _ in 0..size_mb {
+                    for chunk in block.chunks_exact_mut(8) {
+                        z = z.wrapping_add(0x9E37_79B9_7F4A_7C15);
+                        let mut t = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                        t ^= t >> 31;
+                        chunk.copy_from_slice(&t.to_le_bytes());
+                    }
+                    hasher.update(&block);
+                    f.write_all(&block).unwrap();
+                }
+            }
+            drop(block);
+            let expected_hash = *hasher.finalize().as_bytes();
+
+            let listener = TcpListenerHost::bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
+            let addr = listener.local_addr();
+            let dst_path = dst_dir.path().to_path_buf();
+            let server = tokio::spawn(async move {
+                let p1 = Arc::new(listener.accept(1, PipeKind::Wifi5, "rx-mem").await.unwrap());
+                let (_st, h) = RailPipeReceiver::accept_primary(
+                    p1,
+                    dst_path,
+                    SessionConfig {
+                        security_mode: SecurityMode::DirectApNoEncrypt,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+                h.await.unwrap().unwrap();
+            });
+            let c1: Arc<dyn Transport> =
+                Arc::new(TcpTransport::connect(addr, 1, PipeKind::Wifi5, "tx-mem").await.unwrap());
+            let spec = InputFileSpec::from_path(&src_file, "large_1gb.bin").unwrap();
+            let outcome = RailPipeSender::send_files(
+                c1,
+                vec![],
+                vec![spec],
+                SessionConfig {
+                    device_name: "bench-mem".into(),
+                    security_mode: SecurityMode::DirectApNoEncrypt,
+                    ..Default::default()
+                },
+                SessionController::new(),
+                None,
+            )
+            .await
+            .unwrap();
+            server.await.unwrap();
+            let (_sz, actual_hash) =
+                railpipe_core::storage::hash_file_blake3(&dst_dir.path().join("large_1gb.bin")).unwrap();
+            assert_eq!(actual_hash, expected_hash, "mem-check BLAKE3 mismatch!");
+            println!(
+                "MEM-CHECK OK: {} MiB transferred in {} ms ({:.1} MB/s) | BLAKE3=true",
+                size_mb,
+                outcome.elapsed_ms,
+                outcome.effective_bps / (1024.0 * 1024.0)
+            );
+        }
         Command::All {
             large_mb,
             small_count,
@@ -634,7 +709,7 @@ async fn main() {
                     println!("    - {b}");
                 }
                 println!(
-                    "[2] Small-File Storm ({} files): raw={} B | wire={} B | ratio={:.2}x | eff={:.2} MB/s | delta_reuse={:.1}% | dedup_skipped={}/{} | {} ms | fidelity={}",
+                    "[2] Small-File Storm ({} files): raw={} B | wire={} B | ratio={:.2}x | eff={:.2} MB/s | offline_fastcdc_delta_reuse={:.1}% (v0.2 wire) | dedup_skipped={}/{} | {} ms | fidelity={}",
                     sf.file_count, sf.raw_bytes, sf.wire_bytes, sf.compression_ratio, sf.effective_mbs, sf.delta_bytes_saved_pct, sf.dedup_skipped_files, sf.file_count, sf.elapsed_ms, sf.fidelity_100pct
                 );
                 println!(

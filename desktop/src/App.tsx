@@ -571,15 +571,12 @@ export default function App() {
         durationMs: 2500,
       });
       setSpeedReport(report);
-      // Populate sparkline visually with measured speed curve
-      const base = report.combined_mb_per_sec;
-      setSpeedHistory(
-        Array.from({ length: 24 }, (_, i) => {
-          const ramp = Math.min(1, (i + 4) / 14);
-          const wave = 1 + Math.sin(i * 0.65) * 0.06;
-          return Math.max(0.2, base * ramp * wave);
-        })
-      );
+      // Push actual measured throughput points (zero synthetic sine waves)
+      const measuredPoints = report.pipes
+        .map((p) => p.mb_per_sec)
+        .filter((v) => v > 0.05);
+      measuredPoints.push(report.combined_mb_per_sec);
+      setSpeedHistory((prev) => [...prev.slice(measuredPoints.length), ...measuredPoints]);
       setNotice({
         tone: "ok",
         text: `Speed Test: ${report.combined_mb_per_sec.toFixed(1)} MB/s — ${
@@ -786,7 +783,7 @@ export default function App() {
           ? "BLAKE3 Exact Match"
           : f.lane === "LaneB"
           ? "Media Bypass"
-          : "Zstd / Delta",
+          : "Compressed (LZ4/Zstd)",
         sub: f.dedup_skipped
           ? "Skipped (already on device)"
           : `${formatBytes(f.transferred_bytes)} of ${formatBytes(f.total_bytes)}`,
@@ -799,7 +796,7 @@ export default function App() {
       totalBytes: f.size,
       doneBytes: 0,
       pctVal: 0,
-      tag: f.lane === "LaneB" ? "Media Bypass" : "Zstd / Delta",
+      tag: f.lane === "LaneB" ? "Media Bypass" : "Compressed (LZ4/Zstd)",
       sub: `${formatBytes(f.size)} · Ready to send`,
     }));
   }, [telemetry.files, pathSummary]);
@@ -817,7 +814,7 @@ export default function App() {
           </div>
           <div>
             <div className="rp-brand-title">RailPipe</div>
-            <div className="rp-brand-sub">v2.0 · Tauri v2</div>
+            <div className="rp-brand-sub">v0.1.0 · Tauri v2</div>
           </div>
         </div>
 
@@ -1050,7 +1047,7 @@ export default function App() {
                   </div>
                   <div className="rp-link-footer">
                     <span>
-                      Bonded via RailPipe Core v2 · {activeLinkCount} link(s) ready · Zero packet loss
+                      RailPipe Core v0.1.0 · {activeLinkCount} link(s) · {telemetry.failover_requeues} requeue(s)
                     </span>
                     {isActive && activeAdbPort != null && (
                       <button className="rp-text-btn" onClick={() => void handleHotPlugUsb()}>

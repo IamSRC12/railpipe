@@ -7,11 +7,11 @@ Open-source, zero-cloud, multi-path local file transfer protocol and cross-platf
 
 ## Screenshots
 
-| Windows Desktop (live capture) | Android Host / Receive (UI preview) | Android Send & Telemetry (UI preview) |
-| :---: | :---: | :---: |
-| ![RailPipe Windows Desktop](docs/screenshots/windows-desktop-dark.png) | ![RailPipe Android Host Preview](docs/screenshots/android-host-preview.png) | ![RailPipe Android Send Preview](docs/screenshots/android-send-preview.png) |
+| Windows Desktop v3 (live capture) | Android Transfer v3 (UI preview) |
+| :---: | :---: |
+| ![RailPipe Windows Desktop v3](docs/screenshots/windows-desktop-v3.png) | ![RailPipe Android v3 Preview](docs/screenshots/android-send-preview.png) |
 
-*Windows screenshot is a live DPI-aware capture of `railpipe-desktop.exe`. Android images are UI previews mirroring `RailPipeScreen.kt` / `RailPipeTheme.kt` with sample Phase 1 benchmark figures until real-device captures are added.*
+*Windows screenshot is a live DPI-aware capture of `railpipe-desktop.exe` (warm linen & forest-emerald default theme). Android image is a UI preview mirroring the v3 Compose theme with sample Phase 1 benchmark figures until real-device captures are added.*
 
 ## Installers (GitHub Releases)
 
@@ -28,25 +28,28 @@ Windows Firewall silently drops unsolicited inbound connections from unfamiliar 
 |  (Tauri v2 + Rust railpipe-core) |             |  (Kotlin Compose + railpipe-ffi) |
 |                                  |             |                                  |
 |  Shared Work Queue & Scheduler   |             |  TcpListenerHost :47200          |
-|  - Two-lane engine (A / B)       |             |  UDP Beacon      :47201          |
+|  - Lazy bounded Lane B reader    |             |  UDP Beacon      :47201          |
 |  - Adaptive per-pipe window      |  Wi-Fi TCP  |  Direct AP Host (5 GHz -> 2.4)   |
 |  - Tail racing & 3s watchdog     +------------>|  - Outbound from Windows         |
 |  - Outbound TCP only (asInvoker) |             |  - Zero Windows Firewall popup   |
 |                                  |             |                                  |
 |  adb forward tcp:<loc> tcp:47200 |  USB (ADB)  |  Decoupled Storage Ring (24 MiB) |
-|  - Live ADB hot-plug watcher     +------------>|  - .part.meta resume bitset      |
+|  - Daemon socket hot-plug watch  +------------>|  - .part.meta resume bitset      |
 |  - ATTACH_PIPE HMAC mid-transfer |             |  - Streaming PackageInstaller    |
 +----------------------------------+             +----------------------------------+
 ```
 
-Once connected, the session is symmetric: either peer can send or receive files over all bonded pipes.
+**v0.1.0 Direction Support:** `Windows → Android` and `Android → Android` are fully implemented. `Android → Windows` receiving is planned for **v0.2** (Windows desktop stays outbound-only to avoid inbound firewall popups).
 
 ### Core Protocol Highlights
 - **34-byte exact binary framing overhead:** `18 B` header (`"RPIP"` magic, type, flags, file ID, chunk index, payload len) + `16 B` truncated BLAKE3 integrity tag.
+- **Bounded memory streaming:** Lane B chunks (`1 MiB`) are read lazily from disk / detached `RawFd` under a `24 MiB` in-flight byte budget — sending 5–10 GB videos does not load the file into RAM.
 - **Two-lane payload engine:**
-  - **Lane A** (`< 4 MiB` or 3-point Shannon entropy `< 7.2` bits/byte): packed into `4 MiB` virtual super-blocks, FastCDC delta pre-pass, parallel compression (`LZ4` on fast links ≥ 20 MB/s, `Zstd` level 1–3 on slower links).
-  - **Lane B** (`≥ 4 MiB` incompressible): bypasses compression, uniform `1 MiB` chunks.
+  - **Lane A** (`< 4 MiB` or 3-point Shannon entropy `< 7.2` bits/byte): packed into `4 MiB` virtual super-blocks and compressed in parallel (`LZ4` on fast Wi-Fi 5 / USB links ≥ 20 MB/s, `Zstd` level 1–3 on slower 2.4 GHz links, auto-derived from active pipe kinds or recent Speed Test).
+  - **Lane B** (`≥ 4 MiB` incompressible): bypasses compression, uniform `1 MiB` lazy chunks.
   - **Zero-byte dedup:** identical full-file BLAKE3 matches are skipped with `0` payload bytes.
+  - **FastCDC wire delta (v0.2 roadmap):** rolling-hash module is implemented and unit-benchmarked offline; over-the-wire `DeltaRequest`/`DeltaResponse` negotiation is planned for v0.2.
+- **Built-in Speed Test (`0x14`–`0x16`):** zero-disk `512 KiB` reused RAM bursts measuring per-pipe and concurrent bonded throughput with 1/5/10 GB ETA estimates.
 - **Compact resume sidecar:** `.part.meta` bitset uses **~1.25 KB per 10 GiB file** (`10,240` chunks at `1 MiB`), flushed atomically every `32 MiB`, on pause/disconnect, and in Android 15+ `Service.onTimeout()`.
 - **Security modes:** Direct AP defaults to encryption OFF (WPA2/WPA3 + 256-bit QR secret for `ATTACH_PIPE` HMAC-SHA256, toggleable); Shared LAN defaults to ON (`X25519 + HKDF-SHA256 + ChaCha20-Poly1305`).
 
@@ -68,15 +71,17 @@ Raw wire throughput is bounded by physical link limits (radio contention, USB 2.
 
 Run on real loopback kernel TCP sockets (`railpipe-bench`):
 
-- **Rust Workspace Tests:** `16 passed, 0 failed` (`railpipe-proto`: 6, `railpipe-core`: 10)
+- **Rust Workspace Tests:** `18 passed, 0 failed` (`railpipe-proto`: 6, `railpipe-core`: 12) + `3 passed` desktop WLAN tests
 - **`[1]` Large Stream** (96 MiB dual real TCP, shaped to 2.4 GHz Wi-Fi 6 + USB 2.0 ADB caps):
-  `wire=34.13 MB/s | eff=34.13 MB/s | 2813 ms | wifi-2.4ghz 40.00 MB (win=4) + usb-2.0-adb 57.00 MB (win=16) | BLAKE3=true`
+  `wire=34.70 MB/s | eff=34.69 MB/s | 2767 ms | wifi-2.4ghz 40.00 MB (win=4) + usb-2.0-adb 57.00 MB (win=16) | BLAKE3=true`
 - **`[2]` Small-File Storm** (5,000 tiny code files):
-  `raw=4,747,964 B | wire=2,184,828 B | compression ratio=2.17x | delta_reuse=88.0% | dedup_skipped=5000/5000 | fidelity=true`
+  `raw=4,747,964 B | wire=1,820,550 B | compression ratio=2.61x | offline FastCDC unit benchmark delta_reuse=88.0% (v0.2 wire) | dedup_skipped=5000/5000 | fidelity=true`
 - **`[3]` Failover** (48 MiB, pipe #2 severed mid-transfer):
-  `requeued=1 | eff=16.30 MB/s | 2945 ms | zero_restart=true | BLAKE3=true`
+  `requeued=1 | eff=16.41 MB/s | 2925 ms | zero_restart=true | BLAKE3=true`
 - **`[4]` Hot-Plug** (48 MiB, `ATTACH_PIPE` HMAC mid-transfer):
-  `pipe_id=2 | eff=26.19 MB/s | 1833 ms | BLAKE3=true`
+  `pipe_id=2 | eff=29.06 MB/s | 1652 ms | BLAKE3=true`
+- **`[5]` 1 GiB Bounded-RAM Check** (`railpipe-bench mem-check --size-mb 1024`):
+  `1024 MiB in 6119 ms (167.3 MB/s) | Peak Working Set: 15.2 MB (sender + receiver in one process) | BLAKE3=true`
 - **Overhead:** `34 B` exact frame overhead (`18 B` header + `16 B` BLAKE3 tag); `.part.meta` bitset `~1.25 KB` per `10 GiB` file.
 
 ## Quick Start
@@ -86,7 +91,7 @@ Double-click `start.bat` or run it from a terminal:
 ```bat
 start.bat
 ```
-Menu options: `[1] Preflight Check`, `[2] Run Core Benchmarks`, `[3] Launch Windows App`, `[4] Build & ADB-Install Android APK`, `[5] Run Full Test Suite`, `[Q] Quit`.
+Menu options: `[1] Preflight Check`, `[2] Run Core Benchmarks`, `[3] Launch Windows App (Dev)`, `[4] Build & ADB-Install Android APK (Rebuilds Rust .so)`, `[5] Run Full Test Suite`, `[6] Install iperf3 (WinGet)`, `[7] Build Windows Release App`, `[Q] Quit`.
 
 ### Manual Commands
 
