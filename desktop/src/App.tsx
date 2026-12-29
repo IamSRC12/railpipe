@@ -6,8 +6,10 @@ import { open } from "@tauri-apps/plugin-dialog";
 import {
   Cable,
   Check,
-  FolderOpen,
   FilePlus2,
+  FolderOpen,
+  Gauge,
+  KeyRound,
   Moon,
   Pause,
   Play,
@@ -15,14 +17,17 @@ import {
   Radar,
   RefreshCw,
   Send,
+  Settings,
   Shield,
   ShieldOff,
+  Smartphone,
   Square,
   Sun,
   Trash2,
   Upload,
   Wifi,
   X,
+  Zap,
 } from "lucide-react";
 import type {
   AdbDeviceDto,
@@ -30,16 +35,20 @@ import type {
   DiscoveredPeerDto,
   PairingInfo,
   PathSummaryDto,
+  PingPeerDto,
   PipeKind,
   SecurityMode,
   SendStartDto,
   SessionOutcomeDto,
+  SpeedTestReportDto,
   TelemetrySnapshot,
   WlanJoinResult,
 } from "./types";
 import {
   formatBytes,
   formatDuration,
+  formatPairingCodeInput,
+  formatSeconds,
   formatSpeedMBs,
   isUsbPipe,
   isWifiPipe,
@@ -52,6 +61,21 @@ type NoticeTone = "ok" | "warn" | "err" | "info";
 interface Notice {
   tone: NoticeTone;
   text: string;
+}
+
+interface ConnectedTarget {
+  id: string;
+  name: string;
+  hostIp: string;
+  port: number;
+  adbPort: number | null;
+  pairingCode: string | null;
+  wifiPipeKind: PipeKind;
+  securityMode: SecurityMode;
+  qrSecretHex: string;
+  wifiOk: boolean;
+  usbOk: boolean;
+  rttMs: number | null;
 }
 
 const EMPTY_TELEMETRY: TelemetrySnapshot = {
@@ -75,52 +99,80 @@ const EMPTY_TELEMETRY: TelemetrySnapshot = {
   error_message: null,
 };
 
+const AUTO_CONNECT_KEY = "railpipe-autoconnect-ids";
+
+function loadAutoConnectIds(): string[] {
+  try {
+    const raw = localStorage.getItem(AUTO_CONNECT_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.filter((x) => typeof x === "string") : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveAutoConnectIds(ids: string[]) {
+  try {
+    localStorage.setItem(AUTO_CONNECT_KEY, JSON.stringify(ids));
+  } catch {
+    // ignore
+  }
+}
+
 function getInitialTheme(): "light" | "dark" {
   try {
     const saved = localStorage.getItem("railpipe-theme");
     if (saved === "light" || saved === "dark") return saved;
   } catch {
-    // ignore storage errors
+    // ignore
   }
-  return window.matchMedia?.("(prefers-color-scheme: dark)").matches
-    ? "dark"
-    : "light";
+  return window.matchMedia?.("(prefers-color-scheme: dark)").matches ? "dark" : "light";
 }
 
 export default function App() {
   const [theme, setTheme] = useState<"light" | "dark">(getInitialTheme);
+  const [settingsOpen, setSettingsOpen] = useState(false);
 
-  // Target & pairing state
+  // Instant Pairing Code
+  const [pairingCodeInput, setPairingCodeInput] = useState("");
+  const [connectingCode, setConnectingCode] = useState(false);
+
+  // Auto-detect Nearby Devices & Auto-Connect
+  const [peers, setPeers] = useState<DiscoveredPeerDto[]>([]);
+  const [adbDevices, setAdbDevices] = useState<AdbDeviceDto[]>([]);
+  const [scanningLan, setScanningLan] = useState(false);
+  const [autoConnectIds, setAutoConnectIds] = useState<string[]>(loadAutoConnectIds);
+
+  // Active Connected Peer
+  const [connected, setConnected] = useState<ConnectedTarget | null>(null);
+  const [connectingId, setConnectingId] = useState<string | null>(null);
+
+  // Built-in Speed Test
+  const [testingSpeed, setTestingSpeed] = useState(false);
+  const [speedReport, setSpeedReport] = useState<SpeedTestReportDto | null>(null);
+
+  // Advanced / Settings options
   const [qrUri, setQrUri] = useState("");
   const [parsedQr, setParsedQr] = useState<PairingInfo | null>(null);
   const [joiningAp, setJoiningAp] = useState(false);
-
-  const [hostIp, setHostIp] = useState("192.168.49.1");
-  const [port, setPort] = useState(47200);
-  const [linkMode, setLinkMode] = useState<"direct_ap" | "shared_lan">("direct_ap");
-  // Defaults OFF for Direct AP (maximizes 2.4 GHz throughput); auto-ON for Shared LAN.
+  const [manualIp, setManualIp] = useState("192.168.49.1");
+  const [manualPort, setManualPort] = useState(47200);
+  const [linkMode, setLinkMode] = useState<"direct_ap" | "shared_lan">("shared_lan");
   const [encryptDirectAp, setEncryptDirectAp] = useState(false);
   const [wifiPipeKind, setWifiPipeKind] = useState<PipeKind>("Wifi5");
-  const [qrSecretHex, setQrSecretHex] = useState("");
-
-  // Discovery & ADB
-  const [scanningLan, setScanningLan] = useState(false);
-  const [peers, setPeers] = useState<DiscoveredPeerDto[]>([]);
-  const [adbDevices, setAdbDevices] = useState<AdbDeviceDto[]>([]);
   const [includeUsbOnSend, setIncludeUsbOnSend] = useState(true);
-  const [manualUsbPort, setManualUsbPort] = useState(47300);
 
-  // Selected files
+  // Files & Transfer state
   const [selectedPaths, setSelectedPaths] = useState<string[]>([]);
   const [pathSummary, setPathSummary] = useState<PathSummaryDto | null>(null);
   const [dragActive, setDragActive] = useState(false);
-
-  // Transfer telemetry
   const [telemetry, setTelemetry] = useState<TelemetrySnapshot>(EMPTY_TELEMETRY);
-  const [busyAction, setBusyAction] = useState(false);
+  const [busySend, setBusySend] = useState(false);
   const [notice, setNotice] = useState<Notice | null>(null);
 
   const themeInitialized = useRef(false);
+  const autoConnectAttemptedRef = useRef<Set<string>>(new Set());
 
   useEffect(() => {
     document.documentElement.setAttribute("data-theme", theme);
@@ -139,15 +191,15 @@ export default function App() {
     return encryptDirectAp ? "DirectApEncrypted" : "DirectApNoEncrypt";
   }, [linkMode, encryptDirectAp]);
 
-  const activeAdbForwardPort = useMemo(() => {
-    const withPort = adbDevices.find((d) => d.state === "device" && d.local_port != null);
-    return withPort?.local_port ?? null;
-  }, [adbDevices]);
-
   const onlineAdbDevices = useMemo(
     () => adbDevices.filter((d) => d.state === "device"),
     [adbDevices]
   );
+
+  const activeAdbPort = useMemo(() => {
+    const dev = onlineAdbDevices.find((d) => d.local_port != null);
+    return dev?.local_port ?? null;
+  }, [onlineAdbDevices]);
 
   const isActive =
     telemetry.state === "Connecting" ||
@@ -157,46 +209,179 @@ export default function App() {
 
   const isPaused = telemetry.state === "Paused";
 
+  const toggleAutoConnect = (deviceKey: string) => {
+    setAutoConnectIds((prev) => {
+      const next = prev.includes(deviceKey)
+        ? prev.filter((k) => k !== deviceKey)
+        : [...prev, deviceKey];
+      saveAutoConnectIds(next);
+      return next;
+    });
+  };
+
   const refreshAdbDevices = useCallback(async () => {
     try {
       const list = await invoke<AdbDeviceDto[]>("get_adb_devices");
       setAdbDevices(list);
-      const fwd = list.find((d) => d.local_port != null);
-      if (fwd?.local_port) {
-        setManualUsbPort(fwd.local_port);
-      }
     } catch {
-      // ADB might not be running or installed
       setAdbDevices([]);
     }
   }, []);
 
-  const inspectAndSetPaths = useCallback(async (paths: string[]) => {
-    const unique = Array.from(new Set(paths.filter((p) => p.trim().length > 0)));
-    setSelectedPaths(unique);
-    if (unique.length === 0) {
-      setPathSummary(null);
-      return;
-    }
+  const scanLanOnce = useCallback(async (quiet: boolean) => {
+    if (!quiet) setScanningLan(true);
     try {
-      const summary = await invoke<PathSummaryDto>("inspect_paths", { paths: unique });
-      setPathSummary(summary);
+      const found = await invoke<DiscoveredPeerDto[]>("scan_lan_peers", {
+        timeoutMs: quiet ? 1600 : 2200,
+      });
+      setPeers(found);
+      if (!quiet && found.length === 0) {
+        setNotice({
+          tone: "info",
+          text: "No nearby devices found yet. Open Receive / Host on your Android phone.",
+        });
+      }
     } catch (err) {
-      setNotice({ tone: "err", text: String(err) });
+      if (!quiet) {
+        setNotice({ tone: "err", text: `Scan failed: ${String(err)}` });
+      }
+    } finally {
+      if (!quiet) setScanningLan(false);
     }
   }, []);
 
-  const addPaths = useCallback(
-    (incoming: string[]) => {
-      if (incoming.length === 0) return;
-      void inspectAndSetPaths([...selectedPaths, ...incoming]);
+  const connectTarget = useCallback(
+    async (opts: {
+      id: string;
+      name: string;
+      hostIp: string;
+      port: number;
+      adbPort: number | null;
+      pairingCode: string | null;
+      wifiPipeKind: PipeKind;
+      securityMode: SecurityMode;
+      qrSecretHex?: string;
+      silent?: boolean;
+    }) => {
+      setConnectingId(opts.id);
+      try {
+        const ping = await invoke<PingPeerDto>("ping_peer", {
+          hostIp: opts.hostIp,
+          port: opts.port,
+          adbLocalPort: includeUsbOnSend ? opts.adbPort : null,
+        });
+        setConnected({
+          id: opts.id,
+          name: opts.name,
+          hostIp: opts.hostIp,
+          port: opts.port,
+          adbPort: opts.adbPort,
+          pairingCode: opts.pairingCode,
+          wifiPipeKind: opts.wifiPipeKind,
+          securityMode: opts.securityMode,
+          qrSecretHex: opts.qrSecretHex ?? "",
+          wifiOk: ping.wifi_ok,
+          usbOk: ping.usb_ok,
+          rttMs: ping.rtt_ms,
+        });
+        setManualIp(opts.hostIp);
+        setManualPort(opts.port);
+        setWifiPipeKind(opts.wifiPipeKind);
+        setSpeedReport(null);
+        if (!opts.silent) {
+          setNotice({
+            tone: ping.reachable ? "ok" : "warn",
+            text: `${opts.name}: ${ping.message}`,
+          });
+        }
+      } catch (err) {
+        if (!opts.silent) {
+          setNotice({ tone: "err", text: `Connection check failed: ${String(err)}` });
+        }
+      } finally {
+        setConnectingId(null);
+      }
     },
-    [inspectAndSetPaths, selectedPaths]
+    [includeUsbOnSend]
   );
 
-  // Initial load & Tauri event listeners
+  // Live background auto-detect (LAN every 4s + ADB events)
   useEffect(() => {
     void refreshAdbDevices();
+    void scanLanOnce(true);
+
+    const lanTimer = window.setInterval(() => {
+      if (!isActive) {
+        void scanLanOnce(true);
+      }
+    }, 4000);
+
+    return () => window.clearInterval(lanTimer);
+  }, [isActive, refreshAdbDevices, scanLanOnce]);
+
+  // Keep connected target updated when USB hot-plugs in or out
+  useEffect(() => {
+    if (!connected) return;
+    if (connected.adbPort !== activeAdbPort) {
+      setConnected((prev) =>
+        prev
+          ? {
+              ...prev,
+              adbPort: activeAdbPort,
+              usbOk: activeAdbPort != null,
+            }
+          : null
+      );
+    }
+  }, [activeAdbPort, connected]);
+
+  // Auto-Connect when a trusted device is detected on LAN or USB
+  useEffect(() => {
+    if (connected || isActive) return;
+    for (const peer of peers) {
+      const key = `lan:${peer.device_name}`;
+      if (autoConnectIds.includes(key) && !autoConnectAttemptedRef.current.has(key)) {
+        autoConnectAttemptedRef.current.add(key);
+        void connectTarget({
+          id: key,
+          name: peer.device_name,
+          hostIp: peer.ip,
+          port: peer.port,
+          adbPort: activeAdbPort,
+          pairingCode: peer.pairing_code,
+          wifiPipeKind: peer.pipe_kind,
+          securityMode: peer.security_mode,
+          silent: false,
+        });
+        return;
+      }
+    }
+    for (const dev of onlineAdbDevices) {
+      const key = `usb:${dev.serial}`;
+      if (
+        dev.local_port != null &&
+        autoConnectIds.includes(key) &&
+        !autoConnectAttemptedRef.current.has(key)
+      ) {
+        autoConnectAttemptedRef.current.add(key);
+        void connectTarget({
+          id: key,
+          name: dev.model ?? dev.serial,
+          hostIp: "",
+          port: 47200,
+          adbPort: dev.local_port,
+          pairingCode: null,
+          wifiPipeKind: "UsbAdb",
+          securityMode: "DirectApNoEncrypt",
+          silent: false,
+        });
+        return;
+      }
+    }
+  }, [peers, onlineAdbDevices, autoConnectIds, connected, isActive, activeAdbPort, connectTarget]);
+
+  // Tauri event listeners & drag-and-drop
+  useEffect(() => {
     invoke<TelemetrySnapshot>("get_telemetry")
       .then((snap) => setTelemetry(snap))
       .catch(() => {});
@@ -211,11 +396,9 @@ export default function App() {
       const o = evt.payload;
       setNotice({
         tone: "ok",
-        text: `Transfer complete: ${o.total_files} file(s), ${formatBytes(
-          o.total_bytes
-        )} in ${formatDuration(o.elapsed_ms)} (${formatSpeedMBs(
-          o.effective_bps
-        )} MB/s effective)`,
+        text: `Done: ${o.total_files} file(s), ${formatBytes(o.total_bytes)} in ${formatDuration(
+          o.elapsed_ms
+        )} (${formatSpeedMBs(o.effective_bps)} MB/s effective)`,
       });
     }).then((u) => unlisteners.push(u));
 
@@ -224,23 +407,18 @@ export default function App() {
     }).then((u) => unlisteners.push(u));
 
     listen<AdbForwardDto>("adb://attached", (evt) => {
-      setManualUsbPort(evt.payload.local_port);
       setNotice({
         tone: "ok",
-        text: `USB device attached (${evt.payload.serial}) -> localhost:${evt.payload.local_port}`,
+        text: `USB phone detected (${evt.payload.serial}) — bonded USB pipe ready`,
       });
       void refreshAdbDevices();
     }).then((u) => unlisteners.push(u));
 
     listen<{ serial: string }>("adb://detached", (evt) => {
-      setNotice({
-        tone: "warn",
-        text: `USB device detached (${evt.payload.serial})`,
-      });
+      setNotice({ tone: "warn", text: `USB cable detached (${evt.payload.serial})` });
       void refreshAdbDevices();
     }).then((u) => unlisteners.push(u));
 
-    // Native Tauri drag-and-drop gives full OS absolute paths
     getCurrentWebview()
       .onDragDropEvent((event) => {
         if (event.payload.type === "over" || event.payload.type === "enter") {
@@ -269,30 +447,129 @@ export default function App() {
     };
   }, [refreshAdbDevices]);
 
+  const inspectAndSetPaths = useCallback(async (paths: string[]) => {
+    const unique = Array.from(new Set(paths.filter((p) => p.trim().length > 0)));
+    setSelectedPaths(unique);
+    if (unique.length === 0) {
+      setPathSummary(null);
+      return;
+    }
+    try {
+      const summary = await invoke<PathSummaryDto>("inspect_paths", { paths: unique });
+      setPathSummary(summary);
+    } catch (err) {
+      setNotice({ tone: "err", text: String(err) });
+    }
+  }, []);
+
+  const addPaths = useCallback(
+    (incoming: string[]) => {
+      if (incoming.length === 0) return;
+      void inspectAndSetPaths([...selectedPaths, ...incoming]);
+    },
+    [inspectAndSetPaths, selectedPaths]
+  );
+
+  const handleConnectPairingCode = async () => {
+    const digits = pairingCodeInput.replace(/\D/g, "");
+    if (digits.length !== 6) {
+      setNotice({ tone: "warn", text: "Enter all 6 digits shown on your Android device." });
+      return;
+    }
+    const formatted = `${digits.slice(0, 3)}-${digits.slice(3)}`;
+    // Fast-path: check already-discovered LAN peers first
+    const cached = peers.find((p) => p.pairing_code === formatted);
+    if (cached) {
+      await connectTarget({
+        id: `lan:${cached.device_name}`,
+        name: cached.device_name,
+        hostIp: cached.ip,
+        port: cached.port,
+        adbPort: activeAdbPort,
+        pairingCode: cached.pairing_code,
+        wifiPipeKind: cached.pipe_kind,
+        securityMode: cached.security_mode,
+      });
+      return;
+    }
+
+    setConnectingCode(true);
+    try {
+      const matched = await invoke<DiscoveredPeerDto>("connect_by_pairing_code", {
+        code: formatted,
+        timeoutMs: 3200,
+      });
+      await connectTarget({
+        id: `lan:${matched.device_name}`,
+        name: matched.device_name,
+        hostIp: matched.ip,
+        port: matched.port,
+        adbPort: activeAdbPort,
+        pairingCode: matched.pairing_code,
+        wifiPipeKind: matched.pipe_kind,
+        securityMode: matched.security_mode,
+      });
+    } catch (err) {
+      setNotice({ tone: "err", text: String(err) });
+    } finally {
+      setConnectingCode(false);
+    }
+  };
+
+  const handleRunSpeedTest = async () => {
+    if (!connected) {
+      setNotice({ tone: "warn", text: "Connect to a device first to test transfer speed." });
+      return;
+    }
+    setTestingSpeed(true);
+    setSpeedReport(null);
+    try {
+      const report = await invoke<SpeedTestReportDto>("run_speed_test", {
+        hostIp: connected.hostIp,
+        port: connected.port,
+        adbLocalPort: includeUsbOnSend ? connected.adbPort : null,
+        wifiPipeKind: connected.wifiPipeKind,
+        durationMs: 2500,
+      });
+      setSpeedReport(report);
+      setNotice({
+        tone: "ok",
+        text: `Speed Test complete: ${report.combined_mb_per_sec.toFixed(1)} MB/s (${
+          report.detected_link_summary
+        })`,
+      });
+    } catch (err) {
+      setNotice({ tone: "err", text: String(err) });
+    } finally {
+      setTestingSpeed(false);
+    }
+  };
+
   const handleParseQr = async () => {
     if (!qrUri.trim()) return;
     try {
       const info = await invoke<PairingInfo>("parse_pairing_qr", { uri: qrUri });
       setParsedQr(info);
-      setHostIp(info.host_ip);
-      setPort(info.port);
-      setQrSecretHex(info.secret_hex);
+      setManualIp(info.host_ip);
+      setManualPort(info.port);
+      const wkind: PipeKind = info.band_ghz === "2.4" ? "Wifi24" : "Wifi5";
+      setWifiPipeKind(wkind);
       if (info.security_mode === "SharedLanEncrypted") {
         setLinkMode("shared_lan");
       } else {
         setLinkMode("direct_ap");
         setEncryptDirectAp(info.security_mode === "DirectApEncrypted");
       }
-      if (info.band_ghz === "2.4") {
-        setWifiPipeKind("Wifi24");
-      } else {
-        setWifiPipeKind("Wifi5");
-      }
-      setNotice({
-        tone: "info",
-        text: `Paired with ${info.device_name} (${info.host_ip}:${info.port}) — ${securityModeLabel(
-          info.security_mode
-        )}`,
+      await connectTarget({
+        id: `qr:${info.device_name}`,
+        name: info.device_name,
+        hostIp: info.host_ip,
+        port: info.port,
+        adbPort: activeAdbPort,
+        pairingCode: null,
+        wifiPipeKind: wkind,
+        securityMode: info.security_mode,
+        qrSecretHex: info.secret_hex,
       });
     } catch (err) {
       setNotice({ tone: "err", text: String(err) });
@@ -301,10 +578,7 @@ export default function App() {
 
   const handleJoinDirectAp = async () => {
     if (!parsedQr?.ssid || !parsedQr?.passphrase) {
-      setNotice({
-        tone: "warn",
-        text: "Parsed QR URI does not include Direct AP SSID/passphrase.",
-      });
+      setNotice({ tone: "warn", text: "Paste a Direct AP QR URI first." });
       return;
     }
     setJoiningAp(true);
@@ -321,64 +595,25 @@ export default function App() {
     }
   };
 
-  const handleScanLan = async () => {
-    setScanningLan(true);
-    try {
-      const found = await invoke<DiscoveredPeerDto[]>("scan_lan_peers", {
-        timeoutMs: 2200,
-      });
-      setPeers(found);
-      if (found.length === 0) {
-        setNotice({ tone: "info", text: "No RailPipe LAN beacons detected." });
-      }
-    } catch (err) {
-      setNotice({ tone: "err", text: `LAN scan failed: ${String(err)}` });
-    } finally {
-      setScanningLan(false);
-    }
-  };
-
-  const applyPeer = (peer: DiscoveredPeerDto) => {
-    setHostIp(peer.ip);
-    setPort(peer.port);
-    setWifiPipeKind(peer.pipe_kind);
-    if (peer.security_mode === "SharedLanEncrypted") {
-      setLinkMode("shared_lan");
-    } else {
-      setLinkMode("direct_ap");
-      setEncryptDirectAp(peer.security_mode === "DirectApEncrypted");
-    }
-    setNotice({
-      tone: "info",
-      text: `Selected ${peer.device_name} (${peer.ip}:${peer.port})`,
+  const handleManualConnect = async () => {
+    await connectTarget({
+      id: `manual:${manualIp}`,
+      name: `Peer (${manualIp})`,
+      hostIp: manualIp.trim(),
+      port: manualPort || 47200,
+      adbPort: activeAdbPort,
+      pairingCode: null,
+      wifiPipeKind,
+      securityMode: effectiveSecurityMode,
     });
-  };
-
-  const handleSetupForward = async (serial: string) => {
-    try {
-      const fwd = await invoke<AdbForwardDto>("setup_adb_forward", {
-        serial,
-        localPort: manualUsbPort || 47300,
-      });
-      setManualUsbPort(fwd.local_port);
-      setNotice({
-        tone: "ok",
-        text: `ADB tunnel ready: localhost:${fwd.local_port} -> device:${fwd.device_port}`,
-      });
-      await refreshAdbDevices();
-    } catch (err) {
-      setNotice({ tone: "err", text: String(err) });
-    }
+    setSettingsOpen(false);
   };
 
   const handlePickFiles = async () => {
     try {
       const result = await open({ multiple: true, directory: false });
-      if (Array.isArray(result)) {
-        addPaths(result);
-      } else if (typeof result === "string") {
-        addPaths([result]);
-      }
+      if (Array.isArray(result)) addPaths(result);
+      else if (typeof result === "string") addPaths([result]);
     } catch (err) {
       setNotice({ tone: "err", text: String(err) });
     }
@@ -387,825 +622,685 @@ export default function App() {
   const handlePickFolder = async () => {
     try {
       const result = await open({ multiple: false, directory: true });
-      if (typeof result === "string") {
-        addPaths([result]);
-      }
+      if (typeof result === "string") addPaths([result]);
     } catch (err) {
       setNotice({ tone: "err", text: String(err) });
     }
   };
 
   const handleSend = async () => {
-    if (selectedPaths.length === 0) {
-      setNotice({ tone: "warn", text: "Add at least one file or folder first." });
+    if (!connected) {
+      setNotice({ tone: "warn", text: "Connect to a device first." });
       return;
     }
-    setBusyAction(true);
+    if (selectedPaths.length === 0) {
+      setNotice({ tone: "warn", text: "Drop or add files to send." });
+      return;
+    }
+    setBusySend(true);
     try {
-      const adbPort =
-        includeUsbOnSend && activeAdbForwardPort != null
-          ? activeAdbForwardPort
-          : null;
       const res = await invoke<SendStartDto>("send_files", {
-        hostIp,
-        port,
+        hostIp: connected.hostIp,
+        port: connected.port,
         paths: selectedPaths,
-        securityMode: effectiveSecurityMode,
-        qrSecretHex: qrSecretHex.trim() || null,
-        adbLocalPort: adbPort,
-        wifiPipeKind,
+        securityMode: connected.securityMode,
+        qrSecretHex: connected.qrSecretHex || null,
+        adbLocalPort: includeUsbOnSend ? connected.adbPort : null,
+        wifiPipeKind: connected.wifiPipeKind,
       });
       setNotice({
-        tone: res.notice ? "warn" : "info",
-        text: res.notice
-          ? `Started over ${res.active_pipes.join(" + ")} (${res.notice})`
-          : `Sending ${res.file_count} file(s) (${formatBytes(
-              res.total_bytes
-            )}) via ${res.active_pipes.join(" + ")}`,
+        tone: "info",
+        text: `Sending ${res.file_count} file(s) (${formatBytes(res.total_bytes)}) over ${res.active_pipes.join(
+          " + "
+        )}`,
       });
     } catch (err) {
       setNotice({ tone: "err", text: String(err) });
     } finally {
-      setBusyAction(false);
+      setBusySend(false);
     }
   };
 
-  const handleAttachUsb = async () => {
-    const targetPort = activeAdbForwardPort ?? manualUsbPort;
-    setBusyAction(true);
+  const handleHotPlugUsb = async () => {
+    if (activeAdbPort == null) {
+      setNotice({ tone: "warn", text: "Plug in an Android phone with USB debugging enabled." });
+      return;
+    }
     try {
-      const pipeId = await invoke<number>("attach_usb_pipe", {
-        adbLocalPort: targetPort,
-      });
-      setNotice({
-        tone: "ok",
-        text: `USB (ADB) pipe #${pipeId} hot-plugged mid-transfer on :${targetPort}`,
-      });
+      const pid = await invoke<number>("attach_usb_pipe", { adbLocalPort: activeAdbPort });
+      setNotice({ tone: "ok", text: `Hot-plugged USB pipe #${pid} into active transfer!` });
     } catch (err) {
       setNotice({ tone: "err", text: String(err) });
-    } finally {
-      setBusyAction(false);
     }
   };
 
-  const handlePause = async () => {
-    const snap = await invoke<TelemetrySnapshot>("pause_transfer");
-    setTelemetry(snap);
-  };
-
-  const handleResume = async () => {
-    const snap = await invoke<TelemetrySnapshot>("resume_transfer");
-    setTelemetry(snap);
-  };
-
-  const handleCancel = async () => {
-    const snap = await invoke<TelemetrySnapshot>("cancel_transfer");
-    setTelemetry(snap);
-    setNotice({ tone: "warn", text: "Transfer cancelled." });
-  };
-
-  // Derive per-pipe speed cards (USB vs Wi-Fi)
-  const usbStats = useMemo(() => {
-    const matching = telemetry.pipes.filter((p) => isUsbPipe(p.pipe_kind) && p.active);
-    return {
-      active: matching.length > 0,
-      bps: matching.reduce((sum, p) => sum + p.wire_bps, 0),
-      rtt: matching[0]?.rtt_ms ?? 0,
-      inflight: matching.reduce((sum, p) => sum + p.inflight_chunks, 0),
-      window: matching.reduce((sum, p) => sum + p.window_size, 0),
-      count: matching.length,
-    };
-  }, [telemetry.pipes]);
-
-  const wifiStats = useMemo(() => {
-    const matching = telemetry.pipes.filter((p) => isWifiPipe(p.pipe_kind) && p.active);
-    return {
-      active: matching.length > 0,
-      label: matching[0] ? pipeKindLabel(matching[0].pipe_kind) : pipeKindLabel(wifiPipeKind),
-      bps: matching.reduce((sum, p) => sum + p.wire_bps, 0),
-      rtt: matching[0]?.rtt_ms ?? 0,
-      inflight: matching.reduce((sum, p) => sum + p.inflight_chunks, 0),
-      window: matching.reduce((sum, p) => sum + p.window_size, 0),
-    };
-  }, [telemetry.pipes, wifiPipeKind]);
-
-  const overallPct = pct(
-    telemetry.effective_bytes_transferred,
-    telemetry.total_bytes
-  );
-
-  const statePillClass =
-    telemetry.state === "Completed" || telemetry.state === "Transferring"
-      ? "pill pill-ok"
-      : telemetry.state === "Paused"
-      ? "pill pill-warn"
-      : telemetry.state === "Failed" || telemetry.state === "Cancelled"
-      ? "pill pill-err"
-      : telemetry.state === "Connecting" || telemetry.state === "Verifying"
-      ? "pill pill-info"
-      : "pill";
+  const overallPct = pct(telemetry.effective_bytes_transferred, telemetry.total_bytes);
 
   return (
     <div className="app-shell">
       {/* Top Bar */}
       <header className="topbar">
         <div className="brand">
-          <span className="brand-mark" aria-hidden="true">
-            <svg width="16" height="16" viewBox="0 0 16 16" fill="none">
-              <rect x="2" y="4" width="12" height="2.6" fill="#f1f5f9" />
-              <rect x="2" y="9.4" width="12" height="2.6" fill="#10b981" />
-            </svg>
+          <span className="brand-mark">
+            <Zap size={14} color="#38bdf8" />
           </span>
           <span className="brand-name">RAILPIPE</span>
-          <span className="brand-sub">WINDOWS SENDER · OUTBOUND ONLY</span>
+          <span className="brand-sub">Fast Local Transfer</span>
         </div>
 
         <div className="topbar-right">
-          {/* Live ADB USB Device Pill */}
+          {connected ? (
+            <span className={`pill ${connected.wifiOk || connected.usbOk ? "pill-ok" : "pill-warn"}`}>
+              <span className="dot" />
+              {connected.name}
+              {connected.wifiOk && connected.usbOk
+                ? " • Wi-Fi + USB"
+                : connected.usbOk
+                ? " • USB"
+                : connected.wifiOk
+                ? " • Wi-Fi"
+                : " • Waiting"}
+            </span>
+          ) : (
+            <span className="pill">
+              <Radar size={12} />
+              Searching nearby...
+            </span>
+          )}
+
           <button
-            className={`pill ${onlineAdbDevices.length > 0 ? "pill-ok" : ""}`}
-            style={{ cursor: "pointer" }}
-            onClick={() => void refreshAdbDevices()}
-            title="Refresh ADB USB devices"
+            className={`btn ${settingsOpen ? "btn-primary" : ""}`}
+            onClick={() => setSettingsOpen((v) => !v)}
+            title="Advanced & Manual Settings"
           >
-            <Cable size={12} />
-            {onlineAdbDevices.length > 0 ? (
-              <span className="mono">
-                USB: {onlineAdbDevices[0].model ?? onlineAdbDevices[0].serial}
-                {activeAdbForwardPort ? ` :${activeAdbForwardPort}` : ""}
-              </span>
-            ) : (
-              <span>USB: NONE</span>
-            )}
+            <Settings size={14} />
+            Settings
           </button>
 
-          <span className={statePillClass}>
-            <span className="dot" />
-            {telemetry.state.toUpperCase()}
-          </span>
-
           <button
-            className="icon-btn"
+            className="btn"
             onClick={() => setTheme((t) => (t === "dark" ? "light" : "dark"))}
-            title={`Switch to ${theme === "dark" ? "light" : "dark"} mode`}
-            aria-label="Toggle color theme"
+            title="Toggle Light / Dark theme"
           >
             {theme === "dark" ? <Sun size={14} /> : <Moon size={14} />}
           </button>
         </div>
       </header>
 
-      <div className="workspace">
-        {/* Left Sidebar: Pairing, LAN Scan, Target, Security, USB */}
-        <aside className="sidebar">
-          {/* QR Pairing URI */}
-          <section className="side-section">
-            <div className="section-head">
-              <span className="section-title">
-                <QrCode size={12} /> PAIRING URI
-              </span>
-              {parsedQr && (
+      {/* Toast / Notice Banner */}
+      {notice && (
+        <div className={`notice notice-${notice.tone}`}>
+          <span>{notice.text}</span>
+          <button className="icon-btn" onClick={() => setNotice(null)} aria-label="Dismiss">
+            <X size={14} />
+          </button>
+        </div>
+      )}
+
+      {/* Main Content */}
+      <main className="main-grid">
+        {/* LEFT COLUMN: Connect (Pairing Code + Auto-Detect) */}
+        <section className="panel">
+          <div className="panel-header">
+            <div className="panel-title">
+              <KeyRound size={15} />
+              <span>1. Instant Connect</span>
+            </div>
+            <button
+              className="btn btn-sm"
+              onClick={() => {
+                void scanLanOnce(false);
+                void refreshAdbDevices();
+              }}
+              disabled={scanningLan}
+            >
+              <RefreshCw size={12} className={scanningLan ? "spin" : ""} />
+              Refresh
+            </button>
+          </div>
+
+          {/* 6-Digit Pairing Code Box */}
+          <div className="code-card">
+            <div className="code-label">Enter 6-Digit Pairing Code from Android</div>
+            <div className="code-row">
+              <input
+                type="text"
+                className="code-input mono"
+                placeholder="482-917"
+                maxLength={7}
+                value={pairingCodeInput}
+                onChange={(e) => setPairingCodeInput(formatPairingCodeInput(e.target.value))}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") void handleConnectPairingCode();
+                }}
+              />
+              <button
+                className="btn btn-primary"
+                onClick={() => void handleConnectPairingCode()}
+                disabled={connectingCode || pairingCodeInput.replace(/\D/g, "").length !== 6}
+              >
+                {connectingCode ? "Finding..." : "Connect"}
+              </button>
+            </div>
+            <div className="hint-text">
+              Open <strong>Receive / Host</strong> on your Android phone to see its 6-digit code.
+            </div>
+          </div>
+
+          {/* Auto-Detected Nearby Devices */}
+          <div className="section-subhead">
+            <span>Nearby Devices (Auto-Detect)</span>
+            <span className="muted-tag">
+              {peers.length} Wi-Fi • {onlineAdbDevices.length} USB
+            </span>
+          </div>
+
+          <div className="device-list">
+            {peers.map((peer) => {
+              const key = `lan:${peer.device_name}`;
+              const isSelected = connected?.id === key;
+              const isAuto = autoConnectIds.includes(key);
+              return (
+                <div key={`${peer.ip}:${peer.port}`} className={`device-card ${isSelected ? "selected" : ""}`}>
+                  <div className="device-info">
+                    <div className="device-name-row">
+                      <Smartphone size={14} />
+                      <strong>{peer.device_name}</strong>
+                      {peer.pairing_code && (
+                        <span className="code-pill mono">{peer.pairing_code}</span>
+                      )}
+                    </div>
+                    <div className="device-meta">
+                      <span className="chip chip-wifi">
+                        <Wifi size={11} /> {pipeKindLabel(peer.pipe_kind)}
+                      </span>
+                      {activeAdbPort != null && (
+                        <span className="chip chip-usb">
+                          <Cable size={11} /> + USB Bonded
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                  <div className="device-actions">
+                    <label className="auto-toggle" title="Auto-connect whenever detected">
+                      <input
+                        type="checkbox"
+                        checked={isAuto}
+                        onChange={() => toggleAutoConnect(key)}
+                      />
+                      <span>Auto</span>
+                    </label>
+                    <button
+                      className={`btn btn-sm ${isSelected ? "btn-ok" : "btn-primary"}`}
+                      disabled={connectingId === key}
+                      onClick={() =>
+                        void connectTarget({
+                          id: key,
+                          name: peer.device_name,
+                          hostIp: peer.ip,
+                          port: peer.port,
+                          adbPort: activeAdbPort,
+                          pairingCode: peer.pairing_code,
+                          wifiPipeKind: peer.pipe_kind,
+                          securityMode: peer.security_mode,
+                        })
+                      }
+                    >
+                      {isSelected ? (
+                        <>
+                          <Check size={12} /> Connected
+                        </>
+                      ) : connectingId === key ? (
+                        "..."
+                      ) : (
+                        "Connect"
+                      )}
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
+
+            {onlineAdbDevices.map((dev) => {
+              const key = `usb:${dev.serial}`;
+              const isSelected = connected?.id === key;
+              const isAuto = autoConnectIds.includes(key);
+              return (
+                <div key={dev.serial} className={`device-card ${isSelected ? "selected" : ""}`}>
+                  <div className="device-info">
+                    <div className="device-name-row">
+                      <Cable size={14} />
+                      <strong>{dev.model ?? dev.serial}</strong>
+                    </div>
+                    <div className="device-meta">
+                      <span className="chip chip-usb">
+                        USB Wired {dev.local_port ? `(:${dev.local_port})` : "(Ready)"}
+                      </span>
+                    </div>
+                  </div>
+                  <div className="device-actions">
+                    <label className="auto-toggle" title="Auto-connect whenever plugged in">
+                      <input
+                        type="checkbox"
+                        checked={isAuto}
+                        onChange={() => toggleAutoConnect(key)}
+                      />
+                      <span>Auto</span>
+                    </label>
+                    <button
+                      className={`btn btn-sm ${isSelected ? "btn-ok" : "btn-primary"}`}
+                      disabled={connectingId === key || dev.local_port == null}
+                      onClick={() =>
+                        void connectTarget({
+                          id: key,
+                          name: dev.model ?? dev.serial,
+                          hostIp: "",
+                          port: 47200,
+                          adbPort: dev.local_port,
+                          pairingCode: null,
+                          wifiPipeKind: "UsbAdb",
+                          securityMode: "DirectApNoEncrypt",
+                        })
+                      }
+                    >
+                      {isSelected ? (
+                        <>
+                          <Check size={12} /> Connected
+                        </>
+                      ) : (
+                        "Connect USB"
+                      )}
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
+
+            {peers.length === 0 && onlineAdbDevices.length === 0 && (
+              <div className="empty-box">
+                <p>No devices detected yet.</p>
+                <span>
+                  1. Open RailPipe on Android and tap <strong>Start Receive / Host</strong>.<br />
+                  2. Keep both on the same Wi-Fi, or plug in a USB cable (silently auto-detected).
+                </span>
+              </div>
+            )}
+          </div>
+
+          {/* Built-In Speed Test Panel */}
+          <div className="speed-box">
+            <div className="speed-box-head">
+              <div className="panel-title">
+                <Gauge size={15} />
+                <span>2. Link Speed Test</span>
+              </div>
+              <button
+                className="btn btn-primary btn-sm"
+                disabled={!connected || testingSpeed || isActive}
+                onClick={() => void handleRunSpeedTest()}
+              >
+                <Gauge size={13} />
+                {testingSpeed ? "Testing..." : "Test Speed"}
+              </button>
+            </div>
+
+            {!connected && (
+              <div className="hint-text">
+                Connect a device above, then click <strong>Test Speed</strong> to measure Wi-Fi, USB,
+                and bonded throughput.
+              </div>
+            )}
+
+            {connected && !speedReport && !testingSpeed && (
+              <div className="hint-text">
+                Ready to measure <strong>{connected.name}</strong> (
+                {connected.wifiOk && connected.usbOk
+                  ? "Wi-Fi + USB Bonded"
+                  : connected.usbOk
+                  ? "USB Wired"
+                  : "Wi-Fi Wireless"}
+                ).
+              </div>
+            )}
+
+            {testingSpeed && (
+              <div className="hint-text">
+                Running zero-disk burst test across active pipes (~3–6 seconds)...
+              </div>
+            )}
+
+            {speedReport && (
+              <div className="speed-results">
+                <div className="speed-hero">
+                  <div>
+                    <div className="speed-big mono">
+                      {speedReport.combined_mb_per_sec.toFixed(1)} <span>MB/s</span>
+                    </div>
+                    <div className="speed-sub">{speedReport.detected_link_summary}</div>
+                  </div>
+                  <div className="speed-pipes">
+                    {speedReport.pipes.map((p) => (
+                      <div key={p.label} className="speed-pipe-row mono">
+                        <span>{p.label}</span>
+                        <strong>{p.mb_per_sec.toFixed(1)} MB/s</strong>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="est-grid">
+                  <div className="est-cell">
+                    <span>1 GB File</span>
+                    <strong className="mono">~{formatSeconds(speedReport.est_1gb_sec)}</strong>
+                  </div>
+                  <div className="est-cell">
+                    <span>5 GB Video</span>
+                    <strong className="mono">~{formatSeconds(speedReport.est_5gb_sec)}</strong>
+                  </div>
+                  <div className="est-cell">
+                    <span>10 GB Video</span>
+                    <strong className="mono">~{formatSeconds(speedReport.est_10gb_sec)}</strong>
+                  </div>
+                </div>
+
+                <div className="speed-tip">{speedReport.recommendation}</div>
+              </div>
+            )}
+          </div>
+        </section>
+
+        {/* RIGHT COLUMN: Files & Live Multi-Path Transfer */}
+        <section className="panel">
+          <div className="panel-header">
+            <div className="panel-title">
+              <Upload size={15} />
+              <span>3. Send Files & Folders</span>
+            </div>
+            <div className="btn-group">
+              <button className="btn btn-sm" onClick={() => void handlePickFiles()} disabled={isActive}>
+                <FilePlus2 size={13} /> Files
+              </button>
+              <button className="btn btn-sm" onClick={() => void handlePickFolder()} disabled={isActive}>
+                <FolderOpen size={13} /> Folder
+              </button>
+              {selectedPaths.length > 0 && !isActive && (
                 <button
                   className="btn btn-sm"
                   onClick={() => {
-                    setParsedQr(null);
-                    setQrUri("");
-                    setQrSecretHex("");
+                    setSelectedPaths([]);
+                    setPathSummary(null);
                   }}
                 >
-                  Clear
+                  <Trash2 size={13} /> Clear
                 </button>
               )}
             </div>
-            <textarea
-              className="textarea mono"
-              placeholder="railpipe://pair?sid=...&sec=...&host=..."
-              value={qrUri}
-              onChange={(e) => setQrUri(e.target.value)}
-            />
-            <div className="row">
+          </div>
+
+          {/* Drag & Drop Zone */}
+          <div
+            className={`dropzone ${dragActive ? "dropzone-active" : ""}`}
+            onClick={() => {
+              if (!isActive) void handlePickFiles();
+            }}
+          >
+            <Upload size={22} />
+            <div className="dropzone-title">
+              {selectedPaths.length === 0
+                ? "Drop videos, APKs, code folders, or backups here"
+                : `${pathSummary?.file_count ?? selectedPaths.length} file(s) ready • ${formatBytes(
+                    pathSummary?.total_bytes ?? 0
+                  )}`}
+            </div>
+            <div className="dropzone-sub">
+              Large videos stream raw across Wi-Fi + USB • Small code/docs get Zstd/LZ4 + Delta sync
+            </div>
+          </div>
+
+          {/* Primary Action Bar */}
+          <div className="action-bar">
+            {!isActive ? (
               <button
-                className="btn btn-sm"
-                style={{ flex: 1 }}
-                onClick={() => void handleParseQr()}
-                disabled={!qrUri.trim()}
+                className="btn btn-primary btn-lg"
+                disabled={!connected || selectedPaths.length === 0 || busySend}
+                onClick={() => void handleSend()}
               >
-                Parse URI
+                <Send size={14} />
+                {busySend
+                  ? "Starting..."
+                  : connected
+                  ? `Send to ${connected.name}`
+                  : "Connect a Device First"}
               </button>
-              <button
-                className="btn btn-sm btn-ok"
-                style={{ flex: 1 }}
-                onClick={() => void handleJoinDirectAp()}
-                disabled={!parsedQr?.ssid || !parsedQr?.passphrase || joiningAp}
-              >
-                {joiningAp ? "Joining..." : "Join Direct AP"}
-              </button>
-            </div>
-            {parsedQr && (
-              <div className="parsed-box mono">
-                <div className="kv-line">
-                  <span className="kv-key">PEER</span>
-                  <span>{parsedQr.device_name}</span>
-                </div>
-                <div className="kv-line">
-                  <span className="kv-key">ENDPOINT</span>
-                  <span>
-                    {parsedQr.host_ip}:{parsedQr.port}
-                  </span>
-                </div>
-                {parsedQr.ssid && (
-                  <div className="kv-line">
-                    <span className="kv-key">AP SSID</span>
-                    <span>
-                      {parsedQr.ssid}
-                      {parsedQr.band_ghz ? ` (${parsedQr.band_ghz} GHz)` : ""}
-                    </span>
-                  </div>
-                )}
-                <div className="kv-line">
-                  <span className="kv-key">SECURITY</span>
-                  <span>{securityModeLabel(parsedQr.security_mode)}</span>
-                </div>
-              </div>
-            )}
-          </section>
-
-          {/* Target & Security */}
-          <section className="side-section">
-            <div className="section-head">
-              <span className="section-title">
-                <Wifi size={12} /> TARGET & SECURITY
-              </span>
-            </div>
-
-            <div className="grid-2">
-              <div>
-                <label className="field-label" htmlFor="host-ip">
-                  Host IP
-                </label>
-                <input
-                  id="host-ip"
-                  className="input mono"
-                  value={hostIp}
-                  onChange={(e) => setHostIp(e.target.value)}
-                  placeholder="192.168.49.1"
-                />
-              </div>
-              <div>
-                <label className="field-label" htmlFor="host-port">
-                  Port
-                </label>
-                <input
-                  id="host-port"
-                  className="input mono"
-                  type="number"
-                  min={1}
-                  max={65535}
-                  value={port}
-                  onChange={(e) => setPort(Number(e.target.value) || 47200)}
-                />
-              </div>
-            </div>
-
-            <div>
-              <span className="field-label">Link Mode</span>
-              <div className="segmented">
-                <button
-                  className={linkMode === "direct_ap" ? "active" : ""}
-                  onClick={() => setLinkMode("direct_ap")}
-                >
-                  Direct AP
-                </button>
-                <button
-                  className={linkMode === "shared_lan" ? "active" : ""}
-                  onClick={() => setLinkMode("shared_lan")}
-                >
-                  Shared LAN
-                </button>
-              </div>
-            </div>
-
-            <div className="toggle-row">
-              <div className="toggle-meta">
-                <span className="toggle-title" style={{ display: "flex", alignItems: "center", gap: 5 }}>
-                  {effectiveSecurityMode === "DirectApNoEncrypt" ? (
-                    <ShieldOff size={12} className="muted" />
-                  ) : (
-                    <Shield size={12} className="text-ok" />
-                  )}
-                  Payload Encryption
-                </span>
-                <span className="toggle-hint">
-                  {linkMode === "shared_lan"
-                    ? "Auto-ON on Shared LAN (ChaCha20-Poly1305)"
-                    : encryptDirectAp
-                    ? "ON — ChaCha20-Poly1305 enabled"
-                    : "OFF — Max Direct AP 2.4 GHz throughput"}
-                </span>
-              </div>
-              <button
-                className={`switch ${
-                  linkMode === "shared_lan" || encryptDirectAp ? "on" : ""
-                }`}
-                role="switch"
-                aria-checked={linkMode === "shared_lan" || encryptDirectAp}
-                disabled={linkMode === "shared_lan"}
-                onClick={() => setEncryptDirectAp((v) => !v)}
-              >
-                <span className="switch-knob" />
-              </button>
-            </div>
-          </section>
-
-          {/* LAN Peer Scan */}
-          <section className="side-section">
-            <div className="section-head">
-              <span className="section-title">
-                <Radar size={12} /> LAN PEERS
-              </span>
-              <button
-                className="btn btn-sm"
-                onClick={() => void handleScanLan()}
-                disabled={scanningLan}
-              >
-                <RefreshCw size={11} />
-                {scanningLan ? "Scanning..." : "Scan LAN"}
-              </button>
-            </div>
-            {peers.length === 0 ? (
-              <div className="empty-note">
-                Scan UDP :47201 for nearby RailPipe hosts.
-              </div>
             ) : (
-              <div className="list-box">
-                {peers.map((p) => (
+              <div className="btn-group">
+                {isPaused ? (
                   <button
-                    key={`${p.ip}:${p.port}`}
-                    className="list-item-btn"
-                    onClick={() => applyPeer(p)}
+                    className="btn btn-primary"
+                    onClick={() => void invoke("resume_transfer")}
                   >
-                    <div>
-                      <div style={{ fontWeight: 600, fontSize: 12 }}>
-                        {p.device_name}
-                      </div>
-                      <div className="mono muted" style={{ fontSize: 10.5 }}>
-                        {p.ip}:{p.port} · {pipeKindLabel(p.pipe_kind)}
-                      </div>
-                    </div>
-                    <span className="lane-badge">{p.device_os.toUpperCase()}</span>
+                    <Play size={14} /> Resume
                   </button>
-                ))}
+                ) : (
+                  <button className="btn" onClick={() => void invoke("pause_transfer")}>
+                    <Pause size={14} /> Pause
+                  </button>
+                )}
+                <button className="btn btn-danger" onClick={() => void invoke("cancel_transfer")}>
+                  <Square size={14} /> Cancel
+                </button>
+                {activeAdbPort != null && (
+                  <button className="btn" onClick={() => void handleHotPlugUsb()}>
+                    <Cable size={14} /> Boost w/ USB
+                  </button>
+                )}
               </div>
             )}
-          </section>
 
-          {/* USB ADB Devices */}
-          <section className="side-section" style={{ borderBottom: 0 }}>
-            <div className="section-head">
-              <span className="section-title">
-                <Cable size={12} /> USB (ADB)
-              </span>
-              <button
-                className="btn btn-sm"
-                onClick={() => void refreshAdbDevices()}
-              >
-                <RefreshCw size={11} /> Refresh
-              </button>
-            </div>
+            <label className="auto-toggle">
+              <input
+                type="checkbox"
+                checked={includeUsbOnSend}
+                onChange={(e) => setIncludeUsbOnSend(e.target.checked)}
+                disabled={isActive}
+              />
+              <span>Bond USB + Wi-Fi when plugged in</span>
+            </label>
+          </div>
 
-            <div className="toggle-row">
-              <div className="toggle-meta">
-                <span className="toggle-title">Bond USB on Send</span>
-                <span className="toggle-hint">
-                  Uses forwarded ADB port when attached
-                </span>
-              </div>
-              <button
-                className={`switch ${includeUsbOnSend ? "on" : ""}`}
-                role="switch"
-                aria-checked={includeUsbOnSend}
-                onClick={() => setIncludeUsbOnSend((v) => !v)}
-              >
-                <span className="switch-knob" />
-              </button>
-            </div>
-
-            {adbDevices.length === 0 ? (
-              <div className="empty-note">
-                Plug in Android via USB with USB debugging enabled. Watcher runs every 2s.
-              </div>
-            ) : (
-              <div className="list-box">
-                {adbDevices.map((d) => (
-                  <div key={d.serial} className="list-item">
-                    <div style={{ minWidth: 0 }}>
-                      <div style={{ fontWeight: 600, fontSize: 12 }}>
-                        {d.model ?? d.serial}
-                      </div>
-                      <div className="mono muted" style={{ fontSize: 10.5 }}>
-                        {d.serial} · {d.state}
-                        {d.local_port ? ` · :${d.local_port}` : ""}
-                      </div>
-                    </div>
-                    {d.state === "device" && !d.local_port && (
-                      <button
-                        className="btn btn-sm"
-                        onClick={() => void handleSetupForward(d.serial)}
-                      >
-                        Forward
-                      </button>
-                    )}
-                    {d.local_port && (
-                      <span className="lane-badge lane-a">:{d.local_port}</span>
+          {/* Live Telemetry Progress */}
+          {(isActive || telemetry.total_bytes > 0) && (
+            <div className="telemetry-card">
+              <div className="telemetry-top">
+                <div>
+                  <div className="telemetry-speed mono">
+                    {formatSpeedMBs(telemetry.combined_wire_bps)} <span>MB/s wire</span>
+                    {telemetry.effective_bps > telemetry.combined_wire_bps * 1.05 && (
+                      <em className="eff-tag">
+                        ({formatSpeedMBs(telemetry.effective_bps)} MB/s effective)
+                      </em>
                     )}
                   </div>
-                ))}
+                  <div className="hint-text">
+                    {formatBytes(telemetry.effective_bytes_transferred)} /{" "}
+                    {formatBytes(telemetry.total_bytes)} • ETA {formatDuration(telemetry.eta_ms)} •{" "}
+                    {telemetry.state}
+                  </div>
+                </div>
+                <strong className="mono">{overallPct.toFixed(0)}%</strong>
               </div>
-            )}
-          </section>
-        </aside>
 
-        {/* Right Main Pane */}
-        <main className="main-pane">
-          {notice && (
-            <div
-              className={`notice ${
-                notice.tone === "ok"
-                  ? "notice-ok"
-                  : notice.tone === "warn"
-                  ? "notice-warn"
-                  : notice.tone === "err"
-                  ? "notice-err"
-                  : "notice-info"
-              }`}
-            >
-              <span>{notice.text}</span>
-              <button
-                className="icon-btn"
-                style={{ width: 20, height: 20, border: 0, background: "transparent" }}
-                onClick={() => setNotice(null)}
-                aria-label="Dismiss notice"
-              >
-                <X size={13} />
-              </button>
+              <div className="progress-track">
+                <div className="progress-fill" style={{ width: `${overallPct}%` }} />
+              </div>
+
+              {telemetry.pipes.length > 0 && (
+                <div className="pipe-bars">
+                  {telemetry.pipes.map((p) => (
+                    <div key={p.pipe_id} className="pipe-bar-row">
+                      <span className="pipe-tag">
+                        {isUsbPipe(p.pipe_kind) ? (
+                          <Cable size={12} />
+                        ) : isWifiPipe(p.pipe_kind) ? (
+                          <Wifi size={12} />
+                        ) : (
+                          <Zap size={12} />
+                        )}
+                        {p.label}
+                      </span>
+                      <span className="mono">{formatSpeedMBs(p.wire_bps)} MB/s</span>
+                    </div>
+                  ))}
+                </div>
+              )}
             </div>
           )}
 
-          {/* Drag & Drop File/Folder Picker */}
-          <section
-            className={`dropzone ${dragActive ? "drag-active" : ""}`}
-            onDragOver={(e) => {
-              e.preventDefault();
-              setDragActive(true);
-            }}
-            onDragLeave={() => setDragActive(false)}
-            onDrop={(e) => {
-              e.preventDefault();
-              setDragActive(false);
-              // HTML5 fallback when Tauri native drop isn't available
-              const htmlPaths: string[] = [];
-              for (let i = 0; i < e.dataTransfer.files.length; i++) {
-                const f = e.dataTransfer.files[i] as File & { path?: string };
-                if (f.path) htmlPaths.push(f.path);
-              }
-              if (htmlPaths.length > 0) addPaths(htmlPaths);
-            }}
-          >
-            <div className="dropzone-left">
-              <div className="dropzone-icon">
-                <Upload size={16} />
+          {/* Selected / Active File List */}
+          <div className="file-list">
+            {(telemetry.files.length > 0
+              ? telemetry.files.slice(0, 40).map((f) => ({
+                  key: String(f.file_id),
+                  name: f.rel_path,
+                  size: f.total_bytes,
+                  done: f.transferred_bytes,
+                  badge: f.dedup_skipped
+                    ? "Skipped (Exact Match)"
+                    : f.completed
+                    ? "Done"
+                    : `${pct(f.transferred_bytes, f.total_bytes).toFixed(0)}%`,
+                }))
+              : (pathSummary?.files ?? []).slice(0, 40).map((f) => ({
+                  key: f.rel_path,
+                  name: f.rel_path,
+                  size: f.size,
+                  done: 0,
+                  badge: f.lane === "LaneA" ? "Compressed" : "Raw Stream",
+                }))
+            ).map((row) => (
+              <div key={row.key} className="file-row">
+                <span className="file-name" title={row.name}>
+                  {row.name}
+                </span>
+                <span className="file-meta mono">
+                  {formatBytes(row.size)} • {row.badge}
+                </span>
               </div>
-              <div>
-                <div className="dropzone-title">
-                  {pathSummary
-                    ? `${pathSummary.file_count} file(s) staged · ${formatBytes(
-                        pathSummary.total_bytes
-                      )}`
-                    : "Drop files or folders here"}
-                </div>
-                <div className="dropzone-sub">
-                  Lane A (&lt; 4 MiB super-blocks + LZ4/Zstd) · Lane B (1 MiB raw chunks)
-                </div>
-              </div>
-            </div>
-            <div className="row">
-              <button className="btn" onClick={() => void handlePickFiles()}>
-                <FilePlus2 size={13} /> Files
-              </button>
-              <button className="btn" onClick={() => void handlePickFolder()}>
-                <FolderOpen size={13} /> Folder
-              </button>
-              {selectedPaths.length > 0 && (
-                <button
-                  className="btn"
-                  onClick={() => void inspectAndSetPaths([])}
-                  disabled={isActive}
-                  title="Clear staged queue"
-                >
-                  <Trash2 size={13} />
-                </button>
-              )}
-            </div>
-          </section>
-
-          {/* Controls Bar */}
-          <div className="action-bar">
-            <div className="action-group">
-              <button
-                className="btn btn-primary"
-                onClick={() => void handleSend()}
-                disabled={isActive || busyAction || selectedPaths.length === 0}
-              >
-                <Send size={13} /> Send Files
-              </button>
-              {isActive && !isPaused && (
-                <button className="btn" onClick={() => void handlePause()}>
-                  <Pause size={13} /> Pause
-                </button>
-              )}
-              {isActive && isPaused && (
-                <button className="btn btn-ok" onClick={() => void handleResume()}>
-                  <Play size={13} /> Resume
-                </button>
-              )}
-              {isActive && (
-                <button
-                  className="btn btn-danger"
-                  onClick={() => void handleCancel()}
-                >
-                  <Square size={12} /> Cancel
-                </button>
-              )}
-            </div>
-
-            <div className="action-group">
-              <span className="muted mono" style={{ fontSize: 11 }}>
-                ADB :
-              </span>
-              <input
-                className="input mono"
-                style={{ width: 68, height: 30, padding: "0 6px" }}
-                type="number"
-                value={activeAdbForwardPort ?? manualUsbPort}
-                onChange={(e) => setManualUsbPort(Number(e.target.value) || 47300)}
-                disabled={!isActive && activeAdbForwardPort != null}
-                title="Local ADB forwarded TCP port"
-              />
-              <button
-                className="btn btn-ok"
-                onClick={() => void handleAttachUsb()}
-                disabled={!isActive || busyAction}
-                title="Hot-plug USB (ADB) pipe into the active transfer"
-              >
-                <Cable size={13} /> Attach USB Mid-Transfer
-              </button>
-            </div>
+            ))}
           </div>
+        </section>
+      </main>
 
-          {/* 4-Card Telemetry Grid + Efficiency Strip */}
-          <div>
-            <div className="telemetry-grid">
-              <div className="metric-card">
-                <div className="metric-label">
-                  <span>USB (ADB)</span>
-                  <span
-                    className={`dot ${usbStats.active ? "text-ok" : "muted"}`}
-                    style={{ opacity: usbStats.active ? 1 : 0.35 }}
-                  />
-                </div>
-                <div className="metric-value mono">
-                  {formatSpeedMBs(usbStats.bps)}
-                  <span className="metric-unit">MB/s</span>
-                </div>
-                <div className="metric-sub mono">
-                  {usbStats.active
-                    ? `RTT ${usbStats.rtt.toFixed(1)} ms · W ${usbStats.inflight}/${usbStats.window}`
-                    : "Standby"}
-                </div>
-              </div>
-
-              <div className="metric-card">
-                <div className="metric-label">
-                  <span>{wifiStats.label}</span>
-                  <span
-                    className={`dot ${wifiStats.active ? "text-info" : "muted"}`}
-                    style={{ opacity: wifiStats.active ? 1 : 0.35 }}
-                  />
-                </div>
-                <div className="metric-value mono">
-                  {formatSpeedMBs(wifiStats.bps)}
-                  <span className="metric-unit">MB/s</span>
-                </div>
-                <div className="metric-sub mono">
-                  {wifiStats.active
-                    ? `RTT ${wifiStats.rtt.toFixed(1)} ms · W ${wifiStats.inflight}/${wifiStats.window}`
-                    : "Standby"}
-                </div>
-              </div>
-
-              <div className="metric-card">
-                <div className="metric-label">COMBINED WIRE</div>
-                <div className="metric-value mono">
-                  {formatSpeedMBs(telemetry.combined_wire_bps)}
-                  <span className="metric-unit">MB/s</span>
-                </div>
-                <div className="metric-sub mono">
-                  Wire: {formatBytes(telemetry.wire_bytes_sent)}
-                </div>
-              </div>
-
-              <div className="metric-card">
-                <div className="metric-label">
-                  <span>EFFECTIVE</span>
-                  <span className="mono">{overallPct.toFixed(0)}%</span>
-                </div>
-                <div className="metric-value mono">
-                  {formatSpeedMBs(telemetry.effective_bps)}
-                  <span className="metric-unit">MB/s</span>
-                </div>
-                <div className="metric-sub mono">
-                  ETA {formatDuration(telemetry.eta_ms)} ·{" "}
-                  {formatBytes(telemetry.effective_bytes_transferred)} /{" "}
-                  {formatBytes(telemetry.total_bytes)}
-                </div>
-              </div>
-            </div>
-
-            <div className="progress-track">
-              <div
-                className={`progress-fill ${
-                  telemetry.state === "Completed" ? "progress-fill-ok" : ""
-                }`}
-                style={{ width: `${overallPct}%` }}
-              />
-            </div>
-
-            <div className="stats-strip mono">
-              <div className="stat-cell">
-                <span className="stat-key">Compression</span>
-                <span className="stat-val">
-                  {formatBytes(telemetry.bytes_saved_compression)}
-                </span>
-              </div>
-              <div className="stat-cell">
-                <span className="stat-key">Delta Saved</span>
-                <span className="stat-val">
-                  {formatBytes(telemetry.bytes_saved_delta)}
-                </span>
-              </div>
-              <div className="stat-cell">
-                <span className="stat-key">Dedup Saved</span>
-                <span className="stat-val">
-                  {formatBytes(telemetry.bytes_saved_dedup)}
-                </span>
-              </div>
-              <div className="stat-cell">
-                <span className="stat-key">Tail-Race Wins</span>
-                <span className="stat-val">{telemetry.tail_race_wins}</span>
-              </div>
-              <div className="stat-cell">
-                <span className="stat-key">Dups Discarded</span>
-                <span className="stat-val">{telemetry.duplicates_discarded}</span>
-              </div>
-              <div className="stat-cell">
-                <span className="stat-key">Failovers</span>
-                <span className="stat-val">{telemetry.failover_requeues}</span>
-              </div>
-            </div>
-          </div>
-
-          {/* Per-File Progress Table */}
-          <section className="panel" style={{ flex: 1 }}>
+      {/* Collapsible Settings / Advanced Drawer */}
+      {settingsOpen && (
+        <div className="drawer-backdrop" onClick={() => setSettingsOpen(false)}>
+          <aside className="drawer" onClick={(e) => e.stopPropagation()}>
             <div className="panel-header">
-              <span className="section-title">
-                {telemetry.files.length > 0
-                  ? `TRANSFER FILES (${telemetry.files.length})`
-                  : `STAGED QUEUE (${pathSummary?.file_count ?? 0})`}
-              </span>
-              <span className="mono muted" style={{ fontSize: 11 }}>
-                {telemetry.session_id_hex
-                  ? `SID ${telemetry.session_id_hex.slice(0, 12)}`
-                  : securityModeLabel(effectiveSecurityMode)}
-              </span>
+              <div className="panel-title">
+                <Settings size={15} />
+                <span>Advanced & Offline Direct AP</span>
+              </div>
+              <button className="icon-btn" onClick={() => setSettingsOpen(false)}>
+                <X size={16} />
+              </button>
             </div>
 
-            <div className="scroll-area">
-              {telemetry.files.length > 0 ? (
-                <table className="file-table">
-                  <thead>
-                    <tr>
-                      <th style={{ width: 76 }}>Lane</th>
-                      <th>File</th>
-                      <th style={{ width: 170 }}>Progress</th>
-                      <th style={{ width: 130, textAlign: "right" }}>Bytes</th>
-                      <th style={{ width: 92, textAlign: "right" }}>Status</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {telemetry.files.map((fp) => {
-                      const p = pct(fp.transferred_bytes, fp.total_bytes);
-                      return (
-                        <tr key={fp.file_id}>
-                          <td>
-                            <span
-                              className={`lane-badge ${
-                                fp.lane === "LaneA" ? "lane-a" : "lane-b"
-                              }`}
-                            >
-                              {fp.lane === "LaneA" ? "LANE A" : "LANE B"}
-                            </span>
-                          </td>
-                          <td className="file-name" title={fp.rel_path}>
-                            {fp.rel_path}
-                          </td>
-                          <td>
-                            <div className="progress-track" style={{ height: 5 }}>
-                              <div
-                                className={`progress-fill ${
-                                  fp.verified || fp.dedup_skipped
-                                    ? "progress-fill-ok"
-                                    : fp.lane === "LaneB"
-                                    ? "progress-fill-wifi"
-                                    : ""
-                                }`}
-                                style={{ width: `${p}%` }}
-                              />
-                            </div>
-                          </td>
-                          <td className="mono" style={{ textAlign: "right", fontSize: 11 }}>
-                            {formatBytes(fp.transferred_bytes)} /{" "}
-                            {formatBytes(fp.total_bytes)}
-                          </td>
-                          <td style={{ textAlign: "right" }}>
-                            {fp.dedup_skipped ? (
-                              <span className="lane-badge lane-a">DEDUP</span>
-                            ) : fp.verified ? (
-                              <span
-                                className="lane-badge lane-a"
-                                style={{ gap: 3 }}
-                              >
-                                <Check size={9} /> VERIFIED
-                              </span>
-                            ) : fp.completed ? (
-                              <span className="lane-badge lane-b">DONE</span>
-                            ) : (
-                              <span className="lane-badge">
-                                {p > 0 ? `${p.toFixed(0)}%` : "QUEUED"}
-                              </span>
-                            )}
-                          </td>
-                        </tr>
-                      );
-                    })}
-                  </tbody>
-                </table>
-              ) : pathSummary && pathSummary.files.length > 0 ? (
-                <table className="file-table">
-                  <thead>
-                    <tr>
-                      <th style={{ width: 76 }}>Lane</th>
-                      <th>Staged File</th>
-                      <th style={{ width: 120, textAlign: "right" }}>Size</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {pathSummary.files.map((f) => (
-                      <tr key={f.rel_path}>
-                        <td>
-                          <span
-                            className={`lane-badge ${
-                              f.lane === "LaneA" ? "lane-a" : "lane-b"
-                            }`}
-                          >
-                            {f.lane === "LaneA" ? "LANE A" : "LANE B"}
-                          </span>
-                        </td>
-                        <td className="file-name" title={f.path}>
-                          {f.rel_path}
-                        </td>
-                        <td className="mono" style={{ textAlign: "right", fontSize: 11 }}>
-                          {formatBytes(f.size)}
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              ) : (
-                <div
-                  className="muted"
-                  style={{
-                    padding: "42px 16px",
-                    textAlign: "center",
-                    fontSize: 12,
-                  }}
-                >
-                  No files staged. Drop files/folders above or pick them to inspect lanes.
+            <div className="drawer-body">
+              <div className="field-group">
+                <label>Offline QR / Direct AP URI (Optional)</label>
+                <div className="code-row">
+                  <input
+                    className="text-input mono"
+                    placeholder="railpipe://pair?..."
+                    value={qrUri}
+                    onChange={(e) => setQrUri(e.target.value)}
+                  />
+                  <button className="btn btn-sm" onClick={() => void handleParseQr()}>
+                    <QrCode size={13} /> Pair
+                  </button>
                 </div>
-              )}
+                {parsedQr?.ssid && (
+                  <button
+                    className="btn btn-primary btn-sm"
+                    onClick={() => void handleJoinDirectAp()}
+                    disabled={joiningAp}
+                  >
+                    {joiningAp ? "Joining Wi-Fi..." : `Join Direct AP (${parsedQr.ssid})`}
+                  </button>
+                )}
+              </div>
+
+              <div className="field-group">
+                <label>Manual Host IP & Port</label>
+                <div className="code-row">
+                  <input
+                    className="text-input mono"
+                    value={manualIp}
+                    onChange={(e) => setManualIp(e.target.value)}
+                    placeholder="192.168.49.1"
+                  />
+                  <input
+                    className="text-input mono"
+                    style={{ width: 90 }}
+                    type="number"
+                    value={manualPort}
+                    onChange={(e) => setManualPort(Number(e.target.value) || 47200)}
+                  />
+                  <button className="btn btn-primary btn-sm" onClick={() => void handleManualConnect()}>
+                    Use
+                  </button>
+                </div>
+              </div>
+
+              <div className="field-group">
+                <label>Security Mode ({securityModeLabel(effectiveSecurityMode)})</label>
+                <div className="btn-group">
+                  <button
+                    className={`btn btn-sm ${linkMode === "shared_lan" ? "btn-primary" : ""}`}
+                    onClick={() => setLinkMode("shared_lan")}
+                  >
+                    <Shield size={12} /> Shared LAN (Encrypted)
+                  </button>
+                  <button
+                    className={`btn btn-sm ${linkMode === "direct_ap" ? "btn-primary" : ""}`}
+                    onClick={() => setLinkMode("direct_ap")}
+                  >
+                    <ShieldOff size={12} /> Direct AP (Fast)
+                  </button>
+                </div>
+                {linkMode === "direct_ap" && (
+                  <label className="auto-toggle" style={{ marginTop: 8 }}>
+                    <input
+                      type="checkbox"
+                      checked={encryptDirectAp}
+                      onChange={(e) => setEncryptDirectAp(e.target.checked)}
+                    />
+                    <span>Force extra ChaCha20 encryption on Direct AP</span>
+                  </label>
+                )}
+              </div>
+
+              <div className="field-group">
+                <label>Wi-Fi Band Hint</label>
+                <div className="btn-group">
+                  <button
+                    className={`btn btn-sm ${wifiPipeKind === "Wifi24" ? "btn-primary" : ""}`}
+                    onClick={() => setWifiPipeKind("Wifi24")}
+                  >
+                    2.4 GHz (2-4 chunks)
+                  </button>
+                  <button
+                    className={`btn btn-sm ${wifiPipeKind === "Wifi5" ? "btn-primary" : ""}`}
+                    onClick={() => setWifiPipeKind("Wifi5")}
+                  >
+                    5 GHz (8-16 chunks)
+                  </button>
+                </div>
+              </div>
             </div>
-          </section>
-        </main>
-      </div>
+          </aside>
+        </div>
+      )}
     </div>
   );
 }

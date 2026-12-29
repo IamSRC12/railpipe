@@ -3,7 +3,9 @@
     Audits the local development environment for building and testing RailPipe.
 #>
 [CmdletBinding()]
-param()
+param(
+    [switch]$InstallIperf3
+)
 
 $ErrorActionPreference = "Continue"
 
@@ -167,13 +169,23 @@ if ($git) {
     $results += Add-Check "git" "MISSING" "Install Git for Windows" "Source Control"
 }
 
-# iperf3 (optional)
+# iperf3 (optional / auto-install with -InstallIperf3)
 $iperf = Get-Command iperf3 -ErrorAction SilentlyContinue
+if (-not $iperf -and $InstallIperf3) {
+    if (Get-Command winget -ErrorAction SilentlyContinue) {
+        Write-Host "Installing iperf3 via WinGet (ar51an.iPerf3)..." -ForegroundColor Cyan
+        & winget install -e --id ar51an.iPerf3 --accept-package-agreements --accept-source-agreements
+        $env:Path = [System.Environment]::GetEnvironmentVariable("Path","Machine") + ";" + [System.Environment]::GetEnvironmentVariable("Path","User")
+        $iperf = Get-Command iperf3 -ErrorAction SilentlyContinue
+    } else {
+        Write-Host "winget not found. Install iperf3 manually from https://github.com/ar51an/iPerf3-win-builds" -ForegroundColor Yellow
+    }
+}
 if ($iperf) {
     $v = ((& iperf3 --version 2>$null) | Select-Object -First 1) -join ""
-    $results += Add-Check "iperf3" "OK" $v "Optional Ceiling Bench"
+    $results += Add-Check "iperf3" "OK" $v "Ceiling Bench"
 } else {
-    $results += Add-Check "iperf3" "OPT" "Not installed (optional)" "Optional Ceiling Bench"
+    $results += Add-Check "iperf3" "OPT" "Run: winget install -e --id ar51an.iPerf3" "Ceiling Bench"
 }
 
 Write-Host ""

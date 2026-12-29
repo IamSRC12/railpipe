@@ -354,10 +354,15 @@ object RailPipeBridge : FfiProgressListener {
         require(parsed.scheme == "railpipe" && parsed.host == "pair") {
             "Expected railpipe://pair?... URI"
         }
-        val ip = parsed.getQueryParameter("ip") ?: error("Missing ip parameter")
+        val ip = parsed.getQueryParameter("host")
+            ?: parsed.getQueryParameter("ip")
+            ?: error("Missing host parameter")
         val port = (parsed.getQueryParameter("port")?.toUShortOrNull()) ?: DEFAULT_TCP_PORT
         val sid = parsed.getQueryParameter("sid").orEmpty()
-        val secret = parsed.getQueryParameter("key") ?: parsed.getQueryParameter("secret").orEmpty()
+        val secret = parsed.getQueryParameter("sec")
+            ?: parsed.getQueryParameter("key")
+            ?: parsed.getQueryParameter("secret")
+            .orEmpty()
         val mode = parsed.getQueryParameter("mode") ?: "ap_plain"
         FfiPairingInfo(
             sessionIdHex = sid,
@@ -365,7 +370,9 @@ object RailPipeBridge : FfiProgressListener {
             hostIp = ip,
             port = port,
             ssid = parsed.getQueryParameter("ssid"),
-            passphrase = parsed.getQueryParameter("psk") ?: parsed.getQueryParameter("pass"),
+            passphrase = parsed.getQueryParameter("pw")
+                ?: parsed.getQueryParameter("psk")
+                ?: parsed.getQueryParameter("pass"),
             bandGhz = parsed.getQueryParameter("band"),
             securityMode = mode,
             deviceName = parsed.getQueryParameter("name") ?: "RailPipe Peer",
@@ -379,6 +386,48 @@ object RailPipeBridge : FfiProgressListener {
             .filter { it.isNotEmpty() && it != "." && it != ".." }
             .joinToString("/")
             .ifEmpty { "file" }
+    }
+
+
+    /**
+     * Deterministic 6-digit pairing code ("XXX-XXX") matching Rust `pairing_code_from_session_hex`.
+     */
+    fun pairingCodeFromSessionHex(sessionIdHex: String): String {
+        val clean = sessionIdHex.trim()
+        val value: Long = if (clean.length >= 8) {
+            runCatching { clean.substring(0, 8).toLong(16) }.getOrElse { 0L }
+        } else {
+            var h = 2166136261L
+            for (b in clean.toByteArray(Charsets.UTF_8)) {
+                h = (h xor (b.toLong() and 0xFFL))
+                h = (h * 16777619L) and 0xFFFFFFFFL
+            }
+            h
+        }
+        val code = (value % 1_000_000L).toInt()
+        return String.format(java.util.Locale.US, "%03d-%03d", code / 1000, code % 1000)
+    }
+
+    /**
+     * Best-effort local IPv4 address for LAN Receive mode (falls back to Direct AP 192.168.49.1).
+     */
+    fun getLocalLanIp(): String {
+        return runCatching {
+            val ifaces = java.net.NetworkInterface.getNetworkInterfaces()
+            while (ifaces.hasMoreElements()) {
+                val iface = ifaces.nextElement()
+                if (!iface.isUp || iface.isLoopback) continue
+                val addrs = iface.inetAddresses
+                while (addrs.hasMoreElements()) {
+                    val addr = addrs.nextElement()
+                    if (addr is java.net.Inet4Address && !addr.isLoopbackAddress) {
+                        val ip = addr.hostAddress
+                        if (!ip.isNullOrBlank()) return@runCatching ip
+                    }
+                }
+            }
+            DEFAULT_GO_IP
+        }.getOrDefault(DEFAULT_GO_IP)
     }
 
     fun shutdown() {

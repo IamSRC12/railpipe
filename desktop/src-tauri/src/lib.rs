@@ -14,8 +14,8 @@ use railpipe_core::{
     TcpTransport, Transport,
 };
 use railpipe_proto::{
-    DEFAULT_TCP_PORT, LANE_A_MAX_FILE_BYTES, LaneKind, PairingInfo, PipeKind, SecurityMode,
-    TelemetrySnapshot, TransferState,
+    normalize_pairing_code, DEFAULT_TCP_PORT, Frame, LANE_A_MAX_FILE_BYTES, LaneKind, MsgType,
+    PairingInfo, PipeKind, SecurityMode, TelemetrySnapshot, TransferState,
 };
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, State};
@@ -47,6 +47,36 @@ pub struct DiscoveredPeerDto {
     pub pipe_kind: PipeKind,
     pub security_mode: SecurityMode,
     pub session_hint: Option<String>,
+    pub pairing_code: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PingPeerDto {
+    pub reachable: bool,
+    pub wifi_ok: bool,
+    pub usb_ok: bool,
+    pub rtt_ms: Option<f64>,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PipeSpeedDto {
+    pub label: String,
+    pub pipe_kind: PipeKind,
+    pub mb_per_sec: f64,
+    pub elapsed_ms: u64,
+    pub bytes_transferred: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SpeedTestReportDto {
+    pub pipes: Vec<PipeSpeedDto>,
+    pub combined_mb_per_sec: f64,
+    pub est_1gb_sec: f64,
+    pub est_5gb_sec: f64,
+    pub est_10gb_sec: f64,
+    pub detected_link_summary: String,
+    pub recommendation: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -122,6 +152,17 @@ impl Default for AppState {
             adb_forwards: Arc::new(Mutex::new(HashMap::new())),
             adb_watcher: Arc::new(AdbWatcher::new(DEFAULT_TCP_PORT, 47300)),
         }
+    }
+}
+
+fn extract_pairing_code(hint: &Option<String>) -> Option<String> {
+    let raw = hint.as_deref()?;
+    let trimmed = raw.strip_prefix("CODE:").unwrap_or(raw);
+    let digits = normalize_pairing_code(trimmed);
+    if digits.len() == 6 {
+        Some(format!("{}-{}", &digits[0..3], &digits[3..6]))
+    } else {
+        None
     }
 }
 
@@ -251,16 +292,291 @@ async fn scan_lan_peers(timeout_ms: Option<u64>) -> Result<Vec<DiscoveredPeerDto
         .map_err(|e| e.to_string())?;
     Ok(peers
         .into_iter()
-        .map(|p| DiscoveredPeerDto {
-            ip: p.addr.to_string(),
-            port: p.beacon.tcp_port,
-            device_name: p.beacon.device_name,
-            device_os: p.beacon.device_os,
-            pipe_kind: p.beacon.pipe_kind,
-            security_mode: p.beacon.security_mode,
-            session_hint: p.beacon.session_hint,
+        .map(|p| {
+            let pairing_code = extract_pairing_code(&p.beacon.session_hint);
+            DiscoveredPeerDto {
+                ip: p.addr.to_string(),
+                port: p.beacon.tcp_port,
+                device_name: p.beacon.device_name,
+                device_os: p.beacon.device_os,
+                pipe_kind: p.beacon.pipe_kind,
+                security_mode: p.beacon.security_mode,
+                session_hint: p.beacon.session_hint,
+                pairing_code,
+            }
         })
         .collect())
+}
+
+#[tauri::command]
+async fn connect_by_pairing_code(
+    code: String,
+    timeout_ms: Option<u64>,
+) -> Result<DiscoveredPeerDto, String> {
+    let normalized = normalize_pairing_code(&code);
+    if normalized.len() != 6 {
+        return Err("Enter a 6-digit pairing code (for example, 482-917).".into());
+    }
+    let formatted = format!("{}-{}", &normalized[0..3], &normalized[3..6]);
+    let timeout = Duration::from_millis(timeout_ms.unwrap_or(3000).clamp(1000, 8000));
+    let peers = DiscoveryService::scan_peers(timeout, None)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    for p in peers {
+        let pcode = extract_pairing_code(&p.beacon.session_hint);
+        if pcode.as_deref() == Some(formatted.as_str()) {
+            return Ok(DiscoveredPeerDto {
+                ip: p.addr.to_string(),
+                port: p.beacon.tcp_port,
+                device_name: p.beacon.device_name,
+                device_os: p.beacon.device_os,
+                pipe_kind: p.beacon.pipe_kind,
+                security_mode: p.beacon.security_mode,
+                session_hint: p.beacon.session_hint,
+                pairing_code: pcode,
+            });
+        }
+    }
+    Err(format!(
+        "No nearby RailPipe device matched code {formatted}. Make sure Receive/Host is started on your Android device on the same Wi-Fi."
+    ))
+}
+
+async fn probe_single_ping(addr: SocketAddr, pipe_kind: PipeKind) -> Option<f64> {
+    let started = std::time::Instant::now();
+    let t = connect_tcp_with_timeout(
+        addr,
+        9000,
+        pipe_kind,
+        "ping".into(),
+        Duration::from_millis(1800),
+    )
+    .await
+    .ok()?;
+    let _ = t
+        .send_frame(&Frame::new(MsgType::Ping, 0, 0, b"rp-ping".to_vec()))
+        .await;
+    let _ = tokio::time::timeout(Duration::from_millis(1200), t.recv_frame()).await;
+    let rtt = started.elapsed().as_secs_f64() * 1000.0;
+    let _ = t.close().await;
+    Some(rtt)
+}
+
+#[tauri::command]
+async fn ping_peer(
+    host_ip: String,
+    port: u16,
+    adb_local_port: Option<u16>,
+) -> Result<PingPeerDto, String> {
+    let mut wifi_ok = false;
+    let mut usb_ok = false;
+    let mut best_rtt: Option<f64> = None;
+
+    let trimmed = host_ip.trim();
+    if !trimmed.is_empty() {
+        if let Ok(ip) = trimmed.parse::<IpAddr>() {
+            let p = if port == 0 { DEFAULT_TCP_PORT } else { port };
+            if let Some(rtt) = probe_single_ping(SocketAddr::new(ip, p), PipeKind::Wifi5).await {
+                wifi_ok = true;
+                best_rtt = Some(rtt);
+            }
+        }
+    }
+    if let Some(lp) = adb_local_port {
+        if let Some(rtt) =
+            probe_single_ping(SocketAddr::from(([127, 0, 0, 1], lp)), PipeKind::UsbAdb).await
+        {
+            usb_ok = true;
+            best_rtt = Some(best_rtt.map_or(rtt, |prev| prev.min(rtt)));
+        }
+    }
+    let reachable = wifi_ok || usb_ok;
+    let message = match (wifi_ok, usb_ok) {
+        (true, true) => "Connected over Wi-Fi + USB (Bonded Ready)".into(),
+        (true, false) => "Connected over Wi-Fi".into(),
+        (false, true) => "Connected over USB (ADB)".into(),
+        (false, false) => "Device not reachable yet — open Receive/Host on Android".into(),
+    };
+    Ok(PingPeerDto {
+        reachable,
+        wifi_ok,
+        usb_ok,
+        rtt_ms: best_rtt,
+        message,
+    })
+}
+
+#[tauri::command]
+async fn run_speed_test(
+    host_ip: String,
+    port: u16,
+    adb_local_port: Option<u16>,
+    wifi_pipe_kind: Option<PipeKind>,
+    duration_ms: Option<u64>,
+) -> Result<SpeedTestReportDto, String> {
+    let dur = duration_ms.unwrap_or(2500).clamp(1000, 6000);
+    let mut pipes_out: Vec<PipeSpeedDto> = Vec::new();
+    let trimmed = host_ip.trim();
+    let wifi_addr = if !trimmed.is_empty() {
+        trimmed
+            .parse::<IpAddr>()
+            .ok()
+            .map(|ip| SocketAddr::new(ip, if port == 0 { DEFAULT_TCP_PORT } else { port }))
+    } else {
+        None
+    };
+    let usb_addr = adb_local_port.map(|lp| SocketAddr::from(([127, 0, 0, 1], lp)));
+    let wkind = wifi_pipe_kind.unwrap_or(PipeKind::Wifi5);
+
+    let mut wifi_mbs: Option<f64> = None;
+    let mut usb_mbs: Option<f64> = None;
+
+    if let Some(addr) = wifi_addr {
+        if let Ok(t) = connect_tcp_with_timeout(
+            addr,
+            9101,
+            wkind,
+            wkind.display_name().into(),
+            Duration::from_secs(3),
+        )
+        .await
+        {
+            if let Ok(res) = RailPipeSender::run_pipe_speed_test(Arc::new(t), dur).await {
+                let mbs = res.wire_bps / (1024.0 * 1024.0);
+                wifi_mbs = Some(mbs);
+                pipes_out.push(PipeSpeedDto {
+                    label: wkind.display_name().into(),
+                    pipe_kind: wkind,
+                    mb_per_sec: mbs,
+                    elapsed_ms: res.elapsed_ms,
+                    bytes_transferred: res.bytes_received,
+                });
+            }
+        }
+    }
+
+    if let Some(addr) = usb_addr {
+        if let Ok(t) = connect_tcp_with_timeout(
+            addr,
+            9102,
+            PipeKind::UsbAdb,
+            "USB (ADB)".into(),
+            Duration::from_secs(3),
+        )
+        .await
+        {
+            if let Ok(res) = RailPipeSender::run_pipe_speed_test(Arc::new(t), dur).await {
+                let mbs = res.wire_bps / (1024.0 * 1024.0);
+                usb_mbs = Some(mbs);
+                pipes_out.push(PipeSpeedDto {
+                    label: "USB (ADB)".into(),
+                    pipe_kind: PipeKind::UsbAdb,
+                    mb_per_sec: mbs,
+                    elapsed_ms: res.elapsed_ms,
+                    bytes_transferred: res.bytes_received,
+                });
+            }
+        }
+    }
+
+    if pipes_out.is_empty() {
+        return Err(
+            "Could not reach any active pipe for Speed Test. Connect to a hosting Android device first (and make sure the updated APK is installed)."
+                .into(),
+        );
+    }
+
+    // If both Wi-Fi and USB responded, run a real concurrent bonded burst to measure true combined speed
+    let combined_mb_per_sec = if let (Some(wa), Some(ua), true, true) =
+        (wifi_addr, usb_addr, wifi_mbs.is_some(), usb_mbs.is_some())
+    {
+        let t1 = connect_tcp_with_timeout(wa, 9103, wkind, "Wi-Fi".into(), Duration::from_secs(3))
+            .await;
+        let t2 = connect_tcp_with_timeout(
+            ua,
+            9104,
+            PipeKind::UsbAdb,
+            "USB".into(),
+            Duration::from_secs(3),
+        )
+        .await;
+        if let (Ok(wt), Ok(ut)) = (t1, t2) {
+            let (r1, r2) = tokio::join!(
+                RailPipeSender::run_pipe_speed_test(Arc::new(wt), dur),
+                RailPipeSender::run_pipe_speed_test(Arc::new(ut), dur),
+            );
+            let b1 = r1.map(|r| r.wire_bps / (1024.0 * 1024.0)).unwrap_or(0.0);
+            let b2 = r2.map(|r| r.wire_bps / (1024.0 * 1024.0)).unwrap_or(0.0);
+            if b1 + b2 > 0.0 {
+                b1 + b2
+            } else {
+                pipes_out.iter().map(|p| p.mb_per_sec).sum()
+            }
+        } else {
+            pipes_out.iter().map(|p| p.mb_per_sec).sum()
+        }
+    } else {
+        pipes_out.iter().map(|p| p.mb_per_sec).sum()
+    };
+
+    let safe_mbs = combined_mb_per_sec.max(0.1);
+    let est_1gb_sec = 1024.0 / safe_mbs;
+    let est_5gb_sec = (5.0 * 1024.0) / safe_mbs;
+    let est_10gb_sec = (10.0 * 1024.0) / safe_mbs;
+
+    let detected_link_summary = match (wifi_mbs, usb_mbs) {
+        (Some(w), Some(u)) => {
+            let w_class = if w >= 55.0 {
+                "5 GHz Wi-Fi"
+            } else {
+                "2.4 GHz / Congested Wi-Fi"
+            };
+            let u_class = if u >= 80.0 { "USB 3.x" } else { "USB 2.0" };
+            format!("{w_class} + {u_class} Bonded")
+        }
+        (Some(w), None) => {
+            if w >= 55.0 {
+                "5 GHz Wi-Fi (Wireless Only)".into()
+            } else {
+                "2.4 GHz / Congested Wi-Fi (Wireless Only)".into()
+            }
+        }
+        (None, Some(u)) => {
+            if u >= 80.0 {
+                "USB 3.x Wired (ADB)".into()
+            } else {
+                "USB 2.0 Wired (ADB)".into()
+            }
+        }
+        (None, None) => "Unknown".into(),
+    };
+
+    let recommendation = match (wifi_mbs, usb_mbs) {
+        (Some(w), None) if w < 30.0 => {
+            "Tip: Your Wi-Fi looks like 2.4 GHz. Plug in a USB cable to bond speeds (2x-4x faster) or switch Android Host to Direct 5 GHz AP.".into()
+        }
+        (Some(_), None) => {
+            "Fast wireless link! Plugging in a USB cable will still bond extra speed and add cable failover.".into()
+        }
+        (None, Some(u)) if u < 60.0 => {
+            "Running on USB 2.0. Connect both devices to Wi-Fi too so RailPipe can bond Wi-Fi + USB simultaneously.".into()
+        }
+        (Some(_), Some(_)) => {
+            "Multi-path bonding active! Large videos will split across Wi-Fi + USB automatically, and code/backups get extra Zstd/LZ4 compression.".into()
+        }
+        _ => "Connection tested and ready for transfer.".into(),
+    };
+
+    Ok(SpeedTestReportDto {
+        pipes: pipes_out,
+        combined_mb_per_sec,
+        est_1gb_sec,
+        est_5gb_sec,
+        est_10gb_sec,
+        detected_link_summary,
+        recommendation,
+    })
 }
 
 #[tauri::command]
@@ -382,7 +698,7 @@ async fn send_files(
 
     if connected_pipes.is_empty() {
         let detail = if notices.is_empty() {
-            "Provide a peer IP address or an attached USB (ADB) device.".to_string()
+            "Connect to a nearby Android device or plug in USB first.".to_string()
         } else {
             notices.join(" | ")
         };
@@ -517,6 +833,7 @@ pub fn run() {
     let app_state = AppState::default();
     let watcher = app_state.adb_watcher.clone();
     let forwards = app_state.adb_forwards.clone();
+    let cleanup_watcher = app_state.adb_watcher.clone();
 
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
@@ -536,20 +853,28 @@ pub fn run() {
                         }
                         AdbEvent::Detached(serial) => {
                             forwards.lock().remove(&serial);
-                            let _ = handle.emit(
-                                "adb://detached",
-                                DetachedPayload { serial },
-                            );
+                            let _ = handle.emit("adb://detached", DetachedPayload { serial });
                         }
                     }
                 }
             });
             Ok(())
         })
+        .on_window_event(move |_window, event| {
+            if let tauri::WindowEvent::Destroyed = event {
+                let w = cleanup_watcher.clone();
+                tauri::async_runtime::spawn(async move {
+                    w.remove_all_forwards().await;
+                });
+            }
+        })
         .invoke_handler(tauri::generate_handler![
             get_adb_devices,
             setup_adb_forward,
             scan_lan_peers,
+            connect_by_pairing_code,
+            ping_peer,
+            run_speed_test,
             parse_pairing_qr,
             join_direct_ap,
             inspect_paths,

@@ -46,6 +46,33 @@ export interface DiscoveredPeerDto {
   pipe_kind: PipeKind;
   security_mode: SecurityMode;
   session_hint: string | null;
+  pairing_code: string | null;
+}
+
+export interface PingPeerDto {
+  reachable: boolean;
+  wifi_ok: boolean;
+  usb_ok: boolean;
+  rtt_ms: number | null;
+  message: string;
+}
+
+export interface PipeSpeedDto {
+  label: string;
+  pipe_kind: PipeKind;
+  mb_per_sec: number;
+  elapsed_ms: number;
+  bytes_transferred: number;
+}
+
+export interface SpeedTestReportDto {
+  pipes: PipeSpeedDto[];
+  combined_mb_per_sec: number;
+  est_1gb_sec: number;
+  est_5gb_sec: number;
+  est_10gb_sec: number;
+  detected_link_summary: string;
+  recommendation: string;
 }
 
 export interface PairingInfo {

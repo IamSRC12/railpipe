@@ -6,9 +6,9 @@ const GIB = 1024 * 1024 * 1024;
 
 export function formatBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
-  if (bytes >= GIB) return `${(bytes / GIB).toFixed(2)} GiB`;
-  if (bytes >= MIB) return `${(bytes / MIB).toFixed(1)} MiB`;
-  if (bytes >= KIB) return `${(bytes / KIB).toFixed(1)} KiB`;
+  if (bytes >= GIB) return `${(bytes / GIB).toFixed(2)} GB`;
+  if (bytes >= MIB) return `${(bytes / MIB).toFixed(1)} MB`;
+  if (bytes >= KIB) return `${(bytes / KIB).toFixed(1)} KB`;
   return `${Math.round(bytes)} B`;
 }
 
@@ -17,15 +17,26 @@ export function formatSpeedMBs(bps: number): string {
   return (bps / MIB).toFixed(1);
 }
 
-export function formatDuration(ms: number | null | undefined): string {
-  if (ms == null || !Number.isFinite(ms) || ms < 0) return "--";
-  const totalSec = Math.ceil(ms / 1000);
-  if (totalSec < 60) return `${totalSec}s`;
-  const m = Math.floor(totalSec / 60);
-  const s = totalSec % 60;
+export function formatSeconds(sec: number): string {
+  if (!Number.isFinite(sec) || sec <= 0) return "--";
+  const rounded = Math.ceil(sec);
+  if (rounded < 60) return `${rounded}s`;
+  const m = Math.floor(rounded / 60);
+  const s = rounded % 60;
   if (m < 60) return `${m}m ${s.toString().padStart(2, "0")}s`;
   const h = Math.floor(m / 60);
   return `${h}h ${(m % 60).toString().padStart(2, "0")}m`;
+}
+
+export function formatDuration(ms: number | null | undefined): string {
+  if (ms == null || !Number.isFinite(ms) || ms < 0) return "--";
+  return formatSeconds(ms / 1000);
+}
+
+export function formatPairingCodeInput(raw: string): string {
+  const digits = raw.replace(/\D/g, "").slice(0, 6);
+  if (digits.length <= 3) return digits;
+  return `${digits.slice(0, 3)}-${digits.slice(3)}`;
 }
 
 export function pipeKindLabel(kind: PipeKind): string {
@@ -48,7 +59,7 @@ export function pipeKindLabel(kind: PipeKind): string {
 export function securityModeLabel(mode: SecurityMode): string {
   switch (mode) {
     case "DirectApNoEncrypt":
-      return "Direct AP (Plain)";
+      return "Direct AP (Fast Plain)";
     case "DirectApEncrypted":
       return "Direct AP (Encrypted)";
     case "SharedLanEncrypted":

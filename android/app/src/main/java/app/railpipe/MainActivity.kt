@@ -1,6 +1,7 @@
 package app.railpipe
 
 import android.Manifest
+import android.content.Context
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
@@ -19,14 +20,19 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.core.content.ContextCompat
+import app.railpipe.core.AndroidSpeedTestResult
 import app.railpipe.core.ApkInstaller
 import app.railpipe.core.DirectApClient
 import app.railpipe.core.DirectApHost
+import app.railpipe.core.LanDiscoveryClient
+import app.railpipe.core.LanPeer
 import app.railpipe.core.PickedFile
 import app.railpipe.core.RailPipeBridge
+import app.railpipe.core.SpeedTestClient
 import app.railpipe.core.TransferService
 import app.railpipe.ui.RailPipeScreen
 import app.railpipe.ui.RailPipeTheme
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.io.File
 
@@ -40,6 +46,12 @@ class MainActivity : ComponentActivity() {
     private val receivedPackagesState = mutableStateOf<List<File>>(emptyList())
     private val isSendingState = mutableStateOf(false)
     private val encryptDirectApState = mutableStateOf(false)
+    private val lanPeersState = mutableStateOf<List<LanPeer>>(emptyList())
+    private val scanningPeersState = mutableStateOf(false)
+    private val speedTestingState = mutableStateOf(false)
+    private val speedResultState = mutableStateOf<AndroidSpeedTestResult?>(null)
+    private val speedErrorState = mutableStateOf<String?>(null)
+    private val autoConnectDevicesState = mutableStateOf<Set<String>>(emptySet())
 
     private val openFilesLauncher = registerForActivityResult(
         ActivityResultContracts.OpenMultipleDocuments(),
@@ -52,7 +64,7 @@ class MainActivity : ComponentActivity() {
 
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions(),
-    ) { /* Permissions are re-checked before invoking Direct AP / notifications */ }
+    ) { }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -61,8 +73,8 @@ class MainActivity : ComponentActivity() {
         directApHost = DirectApHost(this)
         directApClient = DirectApClient(this)
         receivedDir = File(getExternalFilesDir(null) ?: filesDir, "received").apply { mkdirs() }
+        autoConnectDevicesState.value = loadAutoConnectDevices()
         refreshReceivedPackages()
-
         requestRuntimePermissions()
 
         setContent {
@@ -84,10 +96,23 @@ class MainActivity : ComponentActivity() {
             val receivedPackages by receivedPackagesState
             val isSending by isSendingState
             val encryptDirectAp by encryptDirectApState
+            val lanPeers by lanPeersState
+            val scanningPeers by scanningPeersState
+            val speedTesting by speedTestingState
+            val speedResult by speedResultState
+            val speedError by speedErrorState
+            val autoConnectDevices by autoConnectDevicesState
 
             LaunchedEffect(Unit) {
-                // Attempt lazy init once so UI immediately reflects native library availability
                 RailPipeBridge.getOrInitEngine()
+                // Background nearby LAN device auto-detect loop
+                while (true) {
+                    if (!isSendingState.value) {
+                        val found = LanDiscoveryClient.scanOnce(1500)
+                        lanPeersState.value = found
+                    }
+                    delay(3000)
+                }
             }
 
             RailPipeTheme(darkTheme = darkTheme) {
@@ -107,7 +132,57 @@ class MainActivity : ComponentActivity() {
                     receivedPackages = receivedPackages,
                     isSending = isSending,
                     encryptDirectAp = encryptDirectAp,
+                    lanPeers = lanPeers,
+                    scanningPeers = scanningPeers,
+                    autoConnectDevices = autoConnectDevices,
+                    speedTesting = speedTesting,
+                    speedResult = speedResult,
+                    speedError = speedError,
+                    onToggleAutoConnect = { deviceName ->
+                        val next = autoConnectDevicesState.value.toMutableSet()
+                        if (!next.add(deviceName)) next.remove(deviceName)
+                        autoConnectDevicesState.value = next
+                        saveAutoConnectDevices(next)
+                    },
+                    onScanPeers = {
+                        scope.launch {
+                            scanningPeersState.value = true
+                            try {
+                                lanPeersState.value = LanDiscoveryClient.scanOnce(2000)
+                            } finally {
+                                scanningPeersState.value = false
+                            }
+                        }
+                    },
+                    onRunSpeedTest = { hostIp, port ->
+                        scope.launch {
+                            speedTestingState.value = true
+                            speedResultState.value = null
+                            speedErrorState.value = null
+                            try {
+                                val res = SpeedTestClient.run(hostIp, port, durationMs = 2500L)
+                                res.onSuccess { speedResultState.value = it }
+                                    .onFailure { speedErrorState.value = it.message ?: "Speed test failed" }
+                            } finally {
+                                speedTestingState.value = false
+                            }
+                        }
+                    },
                     onEncryptDirectApChange = { encryptDirectApState.value = it },
+                    onStartHostLan = {
+                        TransferService.start(this@MainActivity, "Ready to Receive on Wi-Fi & USB")
+                        scope.launch {
+                            val lanIp = RailPipeBridge.getLocalLanIp()
+                            RailPipeBridge.startHost(
+                                destDir = receivedDir,
+                                hostIp = lanIp,
+                                bindPort = RailPipeBridge.DEFAULT_TCP_PORT,
+                                directAp = false,
+                                encryptDirectAp = false,
+                            )
+                            refreshReceivedPackages()
+                        }
+                    },
                     onStartHostWithDirectAp = {
                         TransferService.start(this@MainActivity, "Hosting Direct AP on port 47200")
                         directApHost.start(
@@ -130,19 +205,6 @@ class MainActivity : ComponentActivity() {
                                 TransferService.stop(this@MainActivity)
                             },
                         )
-                    },
-                    onStartHostTcpOnly = {
-                        TransferService.start(this@MainActivity, "Listening on TCP 47200")
-                        scope.launch {
-                            RailPipeBridge.startHost(
-                                destDir = receivedDir,
-                                hostIp = RailPipeBridge.DEFAULT_GO_IP,
-                                bindPort = RailPipeBridge.DEFAULT_TCP_PORT,
-                                directAp = true,
-                                encryptDirectAp = encryptDirectApState.value,
-                            )
-                            refreshReceivedPackages()
-                        }
                     },
                     onStopHost = {
                         scope.launch {
@@ -194,11 +256,6 @@ class MainActivity : ComponentActivity() {
                             }
                         }
                     },
-                    onAttachUsbPipe = { hostIp, port ->
-                        scope.launch {
-                            RailPipeBridge.attachPipeTcp(hostIp, port, pipeKind = "usb_adb", label = "usb-adb-hotplug")
-                        }
-                    },
                     onPause = { RailPipeBridge.pause() },
                     onResume = { RailPipeBridge.resume() },
                     onCancel = { RailPipeBridge.cancel() },
@@ -216,6 +273,16 @@ class MainActivity : ComponentActivity() {
                 )
             }
         }
+    }
+
+    private fun loadAutoConnectDevices(): Set<String> {
+        val prefs = getSharedPreferences("railpipe_prefs", Context.MODE_PRIVATE)
+        return prefs.getStringSet("auto_connect_devices", emptySet())?.toSet() ?: emptySet()
+    }
+
+    private fun saveAutoConnectDevices(set: Set<String>) {
+        val prefs = getSharedPreferences("railpipe_prefs", Context.MODE_PRIVATE)
+        prefs.edit().putStringSet("auto_connect_devices", set).apply()
     }
 
     private fun refreshReceivedPackages() {

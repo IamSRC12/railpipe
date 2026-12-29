@@ -28,9 +28,9 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Switch
-import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -47,12 +47,13 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import app.railpipe.core.AndroidSpeedTestResult
 import app.railpipe.core.DirectApClientState
 import app.railpipe.core.DirectApState
 import app.railpipe.core.InstallStatus
+import app.railpipe.core.LanPeer
 import app.railpipe.core.PickedFile
 import app.railpipe.core.RailPipeBridge
-import uniffi.railpipe_ffi.FfiFileProgress
 import uniffi.railpipe_ffi.FfiPairingInfo
 import uniffi.railpipe_ffi.FfiSessionOutcome
 import uniffi.railpipe_ffi.FfiTelemetrySnapshot
@@ -61,13 +62,14 @@ import java.util.Locale
 
 data class SendFormState(
     val pairingUri: String = "",
-    val hostIp: String = RailPipeBridge.DEFAULT_GO_IP,
+    val hostIp: String = "",
     val port: String = RailPipeBridge.DEFAULT_TCP_PORT.toString(),
     val adbPort: String = "",
-    val securityMode: String = "ap_plain",
+    val securityMode: String = "lan_enc",
     val qrSecretHex: String = "",
     val ssid: String = "",
     val passphrase: String = "",
+    val connectedName: String = "",
 )
 
 @Composable
@@ -87,9 +89,18 @@ fun RailPipeScreen(
     receivedPackages: List<File>,
     isSending: Boolean,
     encryptDirectAp: Boolean,
+    lanPeers: List<LanPeer>,
+    scanningPeers: Boolean,
+    autoConnectDevices: Set<String>,
+    speedTesting: Boolean,
+    speedResult: AndroidSpeedTestResult?,
+    speedError: String?,
+    onToggleAutoConnect: (String) -> Unit,
+    onScanPeers: () -> Unit,
+    onRunSpeedTest: (hostIp: String, port: Int) -> Unit,
     onEncryptDirectApChange: (Boolean) -> Unit,
+    onStartHostLan: () -> Unit,
     onStartHostWithDirectAp: () -> Unit,
-    onStartHostTcpOnly: () -> Unit,
     onStopHost: () -> Unit,
     onPickFiles: () -> Unit,
     onClearFiles: () -> Unit,
@@ -97,7 +108,6 @@ fun RailPipeScreen(
     onJoinDirectAp: (ssid: String, passphrase: String) -> Unit,
     onDisconnectDirectAp: () -> Unit,
     onSendFiles: (SendFormState) -> Unit,
-    onAttachUsbPipe: (hostIp: String, port: UShort) -> Unit,
     onPause: () -> Unit,
     onResume: () -> Unit,
     onCancel: () -> Unit,
@@ -108,15 +118,35 @@ fun RailPipeScreen(
     modifier: Modifier = Modifier,
 ) {
     val colors = LocalRailPipeColors.current
+    val clipboard = LocalClipboardManager.current
     var selectedTab by remember { mutableIntStateOf(0) }
     var sendForm by remember { mutableStateOf(SendFormState()) }
+    var codeInput by remember { mutableStateOf("") }
+    var codeFeedback by remember { mutableStateOf<String?>(null) }
+    var showAdvancedSend by remember { mutableStateOf(false) }
+    var showAdvancedHost by remember { mutableStateOf(false) }
+
+    // Auto-Connect to a trusted nearby Android host when detected on LAN
+    LaunchedEffect(lanPeers, autoConnectDevices) {
+        if (sendForm.hostIp.isBlank()) {
+            val trusted = lanPeers.firstOrNull { autoConnectDevices.contains(it.deviceName) }
+            if (trusted != null) {
+                sendForm = sendForm.copy(
+                    hostIp = trusted.ip,
+                    port = trusted.port.toString(),
+                    securityMode = trusted.securityMode,
+                    connectedName = trusted.deviceName,
+                )
+            }
+        }
+    }
 
     Column(
         modifier = modifier
             .fillMaxSize()
             .background(colors.bg),
     ) {
-        // Minimalist top bar
+        // Clean Top Bar
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -135,15 +165,10 @@ fun RailPipeScreen(
                     letterSpacing = 1.4.sp,
                 )
                 Spacer(Modifier.width(10.dp))
-                val badgeLabel = when {
-                    isSending -> "SENDING"
-                    isHosting -> "HOSTING"
-                    else -> "IDLE"
-                }
-                val badgeColor = when {
-                    isSending -> colors.accent
-                    isHosting -> colors.success
-                    else -> colors.textMuted
+                val (badgeLabel, badgeColor) = when {
+                    isSending -> "SENDING" to colors.accent
+                    isHosting -> "READY" to colors.success
+                    else -> "IDLE" to colors.textMuted
                 }
                 StatusBadge(label = badgeLabel, color = badgeColor)
             }
@@ -166,7 +191,7 @@ fun RailPipeScreen(
 
         HorizontalDivider(thickness = 1.dp, color = colors.border)
 
-        // Rectangular segmented tab bar
+        // Two simple tabs: Receive (Host) and Send
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -175,13 +200,13 @@ fun RailPipeScreen(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             TabSegment(
-                label = "HOST / RECEIVE",
+                label = "RECEIVE / HOST",
                 selected = selectedTab == 0,
                 onClick = { selectedTab = 0 },
                 modifier = Modifier.weight(1f),
             )
             TabSegment(
-                label = "SEND",
+                label = "SEND FILES",
                 selected = selectedTab == 1,
                 onClick = { selectedTab = 1 },
                 modifier = Modifier.weight(1f),
@@ -190,684 +215,646 @@ fun RailPipeScreen(
 
         HorizontalDivider(thickness = 1.dp, color = colors.border)
 
+        if (!nativeError.isNullOrBlank()) {
+            BannerCard(text = nativeError, accentColor = colors.danger, bgColor = colors.dangerSoft)
+        } else if (!statusMessage.isNullOrBlank()) {
+            BannerCard(text = statusMessage, accentColor = colors.accent, bgColor = colors.accentSoft)
+        }
+
         Column(
             modifier = Modifier
-                .fillMaxSize()
+                .weight(1f)
                 .verticalScroll(rememberScrollState())
                 .padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
-            if (nativeError != null) {
-                NoticeBanner(
-                    title = "NATIVE ENGINE",
-                    message = nativeError,
-                    borderColor = colors.warning,
-                    bgColor = colors.warningSoft,
-                    textColor = colors.warning,
-                )
-            }
-
-            if (!statusMessage.isNullOrBlank() && statusMessage != nativeError) {
-                NoticeBanner(
-                    title = "STATUS",
-                    message = statusMessage,
-                    borderColor = colors.borderStrong,
-                    bgColor = colors.surfaceAlt,
-                    textColor = colors.textSecondary,
-                )
-            }
-
             if (selectedTab == 0) {
-                HostReceiveTab(
-                    isHosting = isHosting,
-                    directApState = directApState,
-                    pairingInfo = pairingInfo,
-                    encryptDirectAp = encryptDirectAp,
-                    receivedPackages = receivedPackages,
-                    installStatus = installStatus,
-                    onEncryptDirectApChange = onEncryptDirectApChange,
-                    onStartHostWithDirectAp = onStartHostWithDirectAp,
-                    onStartHostTcpOnly = onStartHostTcpOnly,
-                    onStopHost = onStopHost,
-                    onInstallPackage = onInstallPackage,
-                    onOpenInstallPermission = onOpenInstallPermission,
-                    onRefreshReceived = onRefreshReceived,
-                    onClearInstallStatus = onClearInstallStatus,
-                )
-            } else {
-                SendTab(
-                    form = sendForm,
-                    onFormChange = { sendForm = it },
-                    pickedFiles = pickedFiles,
-                    clientApState = clientApState,
-                    telemetry = telemetry,
-                    lastOutcome = lastOutcome,
-                    isSending = isSending,
-                    receivedPackages = receivedPackages,
-                    installStatus = installStatus,
-                    onPickFiles = onPickFiles,
-                    onClearFiles = onClearFiles,
-                    onParseQr = onParseQr,
-                    onJoinDirectAp = onJoinDirectAp,
-                    onDisconnectDirectAp = onDisconnectDirectAp,
-                    onSendFiles = { onSendFiles(sendForm) },
-                    onAttachUsbPipe = onAttachUsbPipe,
-                    onPause = onPause,
-                    onResume = onResume,
-                    onCancel = onCancel,
-                    onInstallPackage = onInstallPackage,
-                    onOpenInstallPermission = onOpenInstallPermission,
-                    onRefreshReceived = onRefreshReceived,
-                    onClearInstallStatus = onClearInstallStatus,
-                )
-            }
+                // ======================================================
+                // TAB 0: RECEIVE / HOST (Big 6-Digit Pairing Code)
+                // ======================================================
+                SectionCard(title = "RECEIVE ON THIS PHONE") {
+                    Text(
+                        text = "Start Receive so your Windows PC or another Android phone can auto-detect this device or connect with the 6-digit code.",
+                        color = colors.textSecondary,
+                        fontSize = 12.sp,
+                    )
+                    Spacer(Modifier.height(10.dp))
 
-            Spacer(Modifier.height(12.dp))
-        }
-    }
-}
+                    if (!isHosting) {
+                        Button(
+                            onClick = onStartHostLan,
+                            modifier = Modifier.fillMaxWidth(),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = colors.accent,
+                                contentColor = colors.accentText,
+                            ),
+                        ) {
+                            Text("START RECEIVE (WI-FI + USB READY)", fontWeight = FontWeight.SemiBold)
+                        }
+                        Spacer(Modifier.height(8.dp))
+                        OutlinedButton(
+                            onClick = onStartHostWithDirectAp,
+                            modifier = Modifier.fillMaxWidth(),
+                            border = BorderStroke(1.dp, colors.borderStrong),
+                        ) {
+                            Text("START OFFLINE DIRECT AP (5 GHZ FIRST)", color = colors.textPrimary)
+                        }
+                    } else {
+                        OutlinedButton(
+                            onClick = onStopHost,
+                            modifier = Modifier.fillMaxWidth(),
+                            border = BorderStroke(1.dp, colors.danger),
+                        ) {
+                            Text("STOP RECEIVING", color = colors.danger, fontWeight = FontWeight.SemiBold)
+                        }
+                    }
 
-@Composable
-private fun HostReceiveTab(
-    isHosting: Boolean,
-    directApState: DirectApState,
-    pairingInfo: FfiPairingInfo?,
-    encryptDirectAp: Boolean,
-    receivedPackages: List<File>,
-    installStatus: InstallStatus,
-    onEncryptDirectApChange: (Boolean) -> Unit,
-    onStartHostWithDirectAp: () -> Unit,
-    onStartHostTcpOnly: () -> Unit,
-    onStopHost: () -> Unit,
-    onInstallPackage: (String) -> Unit,
-    onOpenInstallPermission: () -> Unit,
-    onRefreshReceived: () -> Unit,
-    onClearInstallStatus: () -> Unit,
-) {
-    val colors = LocalRailPipeColors.current
-    val clipboard = LocalClipboardManager.current
+                    if (!directApState.error.isNullOrBlank()) {
+                        Spacer(Modifier.height(6.dp))
+                        Text(directApState.error, color = colors.danger, fontSize = 12.sp)
+                    }
+                }
 
-    RectCard(title = "DIRECT AP HOST (PORT 47200)") {
-        Text(
-            text = "Android hosts TCP 47200 (zero Windows firewall popups). Prefers 5 GHz Wi-Fi Direct with automatic 2.4 GHz fallback.",
-            color = colors.textMuted,
-            fontSize = 12.sp,
-            lineHeight = 16.sp,
-        )
+                if (isHosting && pairingInfo != null) {
+                    val code = remember(pairingInfo.sessionIdHex) {
+                        RailPipeBridge.pairingCodeFromSessionHex(pairingInfo.sessionIdHex)
+                    }
 
-        Spacer(Modifier.height(10.dp))
+                    SectionCard(title = "INSTANT 6-DIGIT PAIRING CODE") {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(colors.surfaceAlt, RoundedCornerShape(2.dp))
+                                .border(BorderStroke(1.dp, colors.borderStrong), RoundedCornerShape(2.dp))
+                                .padding(horizontal = 16.dp, vertical = 14.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Column {
+                                Text(
+                                    text = code,
+                                    color = colors.textPrimary,
+                                    fontSize = 30.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    fontFamily = FontFamily.Monospace,
+                                    letterSpacing = 3.sp,
+                                )
+                                Text(
+                                    text = "Type this code on Windows or another Android",
+                                    color = colors.textMuted,
+                                    fontSize = 11.sp,
+                                )
+                            }
+                            OutlinedButton(
+                                onClick = { clipboard.setText(AnnotatedString(code)) },
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                            ) {
+                                Text("COPY", fontSize = 11.sp, color = colors.textPrimary)
+                            }
+                        }
 
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .background(colors.surfaceAlt, RoundedCornerShape(2.dp))
-                .border(BorderStroke(1.dp, colors.border), RoundedCornerShape(2.dp))
-                .padding(horizontal = 12.dp, vertical = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween,
-        ) {
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = "Encrypt Direct AP",
-                    color = colors.textPrimary,
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.Medium,
-                )
-                Text(
-                    text = if (encryptDirectAp) "ChaCha20-Poly1305 ON" else "OFF for max 2.4 GHz speed (Shared LAN auto-ON)",
-                    color = colors.textMuted,
-                    fontSize = 11.sp,
-                )
-            }
-            Switch(
-                checked = encryptDirectAp,
-                onCheckedChange = onEncryptDirectApChange,
-                colors = SwitchDefaults.colors(
-                    checkedThumbColor = colors.accentText,
-                    checkedTrackColor = colors.accent,
-                    uncheckedThumbColor = colors.textMuted,
-                    uncheckedTrackColor = colors.bg,
-                    uncheckedBorderColor = colors.borderStrong,
-                ),
-            )
-        }
+                        Spacer(Modifier.height(12.dp))
+                        Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                            QrCodeView(payload = pairingInfo.qrUri, size = 164.dp)
+                        }
 
-        Spacer(Modifier.height(10.dp))
-
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            if (!isHosting) {
-                PrimaryButton(
-                    text = if (directApState.starting) "STARTING..." else "START DIRECT AP",
-                    enabled = !directApState.starting,
-                    onClick = onStartHostWithDirectAp,
-                    modifier = Modifier.weight(1f),
-                )
-                SecondaryButton(
-                    text = "TCP ONLY",
-                    onClick = onStartHostTcpOnly,
-                )
-            } else {
-                DangerButton(
-                    text = "STOP HOST",
-                    onClick = onStopHost,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-            }
-        }
-
-        if (directApState.error != null) {
-            Spacer(Modifier.height(8.dp))
-            Text(
-                text = directApState.error,
-                color = colors.warning,
-                fontSize = 11.sp,
-                fontFamily = FontFamily.Monospace,
-            )
-        }
-
-        if (isHosting || directApState.active) {
-            Spacer(Modifier.height(10.dp))
-            HorizontalDivider(thickness = 1.dp, color = colors.border)
-            Spacer(Modifier.height(8.dp))
-            KeyValueRow("Endpoint", "${pairingInfo?.hostIp ?: directApState.groupOwnerIp}:${pairingInfo?.port ?: RailPipeBridge.DEFAULT_TCP_PORT}")
-            KeyValueRow("Band", directApState.bandGhz?.let { "$it GHz" } ?: pairingInfo?.bandGhz?.let { "$it GHz" } ?: "LAN / USB")
-            directApState.ssid?.let { KeyValueRow("SSID", it) }
-            directApState.passphrase?.let { KeyValueRow("Passphrase", it) }
-            pairingInfo?.securityMode?.let { KeyValueRow("Security", it) }
-        }
-    }
-
-    if (pairingInfo != null) {
-        RectCard(title = "PAIRING QR CODE") {
-            Column(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalAlignment = Alignment.CenterHorizontally,
-            ) {
-                QrCodeView(payload = pairingInfo.qrUri, size = 196.dp)
-                Spacer(Modifier.height(10.dp))
-                Text(
-                    text = pairingInfo.qrUri,
-                    color = colors.textMuted,
-                    fontSize = 10.sp,
-                    fontFamily = FontFamily.Monospace,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                Spacer(Modifier.height(8.dp))
-                SecondaryButton(
-                    text = "COPY PAIRING URI",
-                    onClick = { clipboard.setText(AnnotatedString(pairingInfo.qrUri)) },
-                    modifier = Modifier.fillMaxWidth(),
-                )
-            }
-        }
-    }
-
-    InstallStatusCard(
-        installStatus = installStatus,
-        receivedPackages = receivedPackages,
-        onInstallPackage = onInstallPackage,
-        onOpenInstallPermission = onOpenInstallPermission,
-        onRefreshReceived = onRefreshReceived,
-        onClearInstallStatus = onClearInstallStatus,
-    )
-}
-
-@Composable
-private fun SendTab(
-    form: SendFormState,
-    onFormChange: (SendFormState) -> Unit,
-    pickedFiles: List<PickedFile>,
-    clientApState: DirectApClientState,
-    telemetry: FfiTelemetrySnapshot?,
-    lastOutcome: FfiSessionOutcome?,
-    isSending: Boolean,
-    receivedPackages: List<File>,
-    installStatus: InstallStatus,
-    onPickFiles: () -> Unit,
-    onClearFiles: () -> Unit,
-    onParseQr: (String) -> FfiPairingInfo?,
-    onJoinDirectAp: (ssid: String, passphrase: String) -> Unit,
-    onDisconnectDirectAp: () -> Unit,
-    onSendFiles: () -> Unit,
-    onAttachUsbPipe: (hostIp: String, port: UShort) -> Unit,
-    onPause: () -> Unit,
-    onResume: () -> Unit,
-    onCancel: () -> Unit,
-    onInstallPackage: (String) -> Unit,
-    onOpenInstallPermission: () -> Unit,
-    onRefreshReceived: () -> Unit,
-    onClearInstallStatus: () -> Unit,
-) {
-    val colors = LocalRailPipeColors.current
-
-    RectCard(title = "PAIR / CONNECT") {
-        CompactTextField(
-            value = form.pairingUri,
-            onValueChange = { onFormChange(form.copy(pairingUri = it)) },
-            label = "Pairing URI (railpipe://pair?...)",
-            singleLine = true,
-        )
-        Spacer(Modifier.height(8.dp))
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            SecondaryButton(
-                text = "PARSE URI",
-                onClick = {
-                    val info = onParseQr(form.pairingUri)
-                    if (info != null) {
-                        onFormChange(
-                            form.copy(
-                                hostIp = info.hostIp,
-                                port = info.port.toString(),
-                                securityMode = info.securityMode,
-                                qrSecretHex = info.secretHex,
-                                ssid = info.ssid.orEmpty(),
-                                passphrase = info.passphrase.orEmpty(),
+                        Spacer(Modifier.height(10.dp))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = "Address: ${pairingInfo.hostIp}:${pairingInfo.port}",
+                                color = colors.textMuted,
+                                fontSize = 11.sp,
+                                fontFamily = FontFamily.Monospace,
                             )
+                            Text(
+                                text = "COPY QR URI",
+                                color = colors.accent,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.clickable {
+                                    clipboard.setText(AnnotatedString(pairingInfo.qrUri))
+                                },
+                            )
+                        }
+
+                        if (!pairingInfo.ssid.isNullOrBlank()) {
+                            Spacer(Modifier.height(6.dp))
+                            Text(
+                                text = "Direct AP: ${pairingInfo.ssid} (${pairingInfo.bandGhz ?: "2.4"} GHz)",
+                                color = colors.success,
+                                fontSize = 12.sp,
+                                fontFamily = FontFamily.Monospace,
+                            )
+                        }
+                    }
+                }
+
+                // Received APKs / Bundles quick installer
+                SectionCard(title = "RECEIVED APKS & PACKAGES (${receivedPackages.size})") {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = "Tap any received .apk, .apks, or .xapk to install.",
+                            color = colors.textMuted,
+                            fontSize = 11.sp,
+                        )
+                        Text(
+                            text = "REFRESH",
+                            color = colors.accent,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.clickable { onRefreshReceived() },
                         )
                     }
-                },
-                modifier = Modifier.weight(1f),
-            )
-            if (clientApState.connected) {
-                SecondaryButton(
-                    text = "LEAVE AP",
-                    onClick = onDisconnectDirectAp,
-                    modifier = Modifier.weight(1f),
-                )
-            } else {
-                SecondaryButton(
-                    text = if (clientApState.connecting) "JOINING..." else "JOIN AP",
-                    enabled = form.ssid.isNotBlank() && !clientApState.connecting,
-                    onClick = { onJoinDirectAp(form.ssid, form.passphrase) },
-                    modifier = Modifier.weight(1f),
-                )
-            }
-        }
 
-        if (clientApState.connected || clientApState.error != null) {
-            Spacer(Modifier.height(6.dp))
-            Text(
-                text = if (clientApState.connected) "Joined Direct AP: ${clientApState.ssid}" else (clientApState.error ?: ""),
-                color = if (clientApState.connected) colors.success else colors.warning,
-                fontSize = 11.sp,
-                fontFamily = FontFamily.Monospace,
-            )
-        }
+                    when (val st = installStatus) {
+                        is InstallStatus.Idle -> {}
+                        is InstallStatus.Preparing -> {
+                            Spacer(Modifier.height(8.dp))
+                            Text(text = "Preparing ${st.label}...", color = colors.textSecondary, fontSize = 12.sp)
+                        }
+                        is InstallStatus.Streaming -> {
+                            Spacer(Modifier.height(8.dp))
+                            Text(text = "Streaming ${st.entry} (${st.label})...", color = colors.textSecondary, fontSize = 12.sp)
+                        }
+                        is InstallStatus.PendingUserAction -> {
+                            Spacer(Modifier.height(8.dp))
+                            Text(text = "Confirm install prompt for ${st.label}.", color = colors.accent, fontSize = 12.sp)
+                        }
+                        is InstallStatus.NeedsPermission -> {
+                            Spacer(Modifier.height(8.dp))
+                            Text(text = "Allow installing apps from RailPipe to continue.", color = colors.warning, fontSize = 12.sp)
+                            Spacer(Modifier.height(6.dp))
+                            OutlinedButton(onClick = onOpenInstallPermission) {
+                                Text("ALLOW INSTALL UNKNOWN APPS", fontSize = 11.sp)
+                            }
+                        }
+                        is InstallStatus.Success -> {
+                            Spacer(Modifier.height(8.dp))
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(text = st.message, color = colors.success, fontSize = 12.sp, modifier = Modifier.weight(1f))
+                                Text(
+                                    text = "DISMISS",
+                                    color = colors.textMuted,
+                                    fontSize = 10.sp,
+                                    modifier = Modifier.clickable { onClearInstallStatus() },
+                                )
+                            }
+                        }
+                        is InstallStatus.Failed -> {
+                            Spacer(Modifier.height(8.dp))
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(text = st.message, color = colors.danger, fontSize = 12.sp, modifier = Modifier.weight(1f))
+                                Text(
+                                    text = "DISMISS",
+                                    color = colors.textMuted,
+                                    fontSize = 10.sp,
+                                    modifier = Modifier.clickable { onClearInstallStatus() },
+                                )
+                            }
+                        }
+                    }
 
-        Spacer(Modifier.height(10.dp))
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            CompactTextField(
-                value = form.hostIp,
-                onValueChange = { onFormChange(form.copy(hostIp = it)) },
-                label = "Host IP",
-                singleLine = true,
-                modifier = Modifier.weight(1.4f),
-            )
-            CompactTextField(
-                value = form.port,
-                onValueChange = { onFormChange(form.copy(port = it)) },
-                label = "Port",
-                singleLine = true,
-                keyboardType = KeyboardType.Number,
-                modifier = Modifier.weight(0.8f),
-            )
-            CompactTextField(
-                value = form.adbPort,
-                onValueChange = { onFormChange(form.copy(adbPort = it)) },
-                label = "ADB Port",
-                singleLine = true,
-                keyboardType = KeyboardType.Number,
-                modifier = Modifier.weight(0.8f),
-            )
-        }
-
-        Spacer(Modifier.height(8.dp))
-        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            listOf(
-                "ap_plain" to "AP PLAIN",
-                "ap_enc" to "AP ENC",
-                "lan_enc" to "LAN ENC",
-            ).forEach { (mode, label) ->
-                TabSegment(
-                    label = label,
-                    selected = form.securityMode == mode,
-                    onClick = { onFormChange(form.copy(securityMode = mode)) },
-                    modifier = Modifier.weight(1f),
-                )
-            }
-        }
-    }
-
-    RectCard(title = "FILES (ZERO-COPY DETACHED FD)") {
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            SecondaryButton(
-                text = "PICK FILES",
-                onClick = onPickFiles,
-                modifier = Modifier.weight(1f),
-            )
-            SecondaryButton(
-                text = "CLEAR (${pickedFiles.size})",
-                enabled = pickedFiles.isNotEmpty() && !isSending,
-                onClick = onClearFiles,
-            )
-        }
-
-        if (pickedFiles.isNotEmpty()) {
-            Spacer(Modifier.height(8.dp))
-            pickedFiles.take(6).forEach { f ->
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(vertical = 3.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
-                    Text(
-                        text = f.displayName,
-                        color = colors.textPrimary,
-                        fontSize = 12.sp,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f),
-                    )
-                    Spacer(Modifier.width(8.dp))
-                    Text(
-                        text = formatBytes(f.sizeBytes),
-                        color = colors.textMuted,
-                        fontSize = 11.sp,
-                        fontFamily = FontFamily.Monospace,
-                    )
+                    if (receivedPackages.isNotEmpty()) {
+                        Spacer(Modifier.height(8.dp))
+                        receivedPackages.take(10).forEach { file ->
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(vertical = 4.dp)
+                                    .border(BorderStroke(1.dp, colors.border), RoundedCornerShape(2.dp))
+                                    .padding(10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = file.name,
+                                        color = colors.textPrimary,
+                                        fontSize = 12.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    Text(
+                                        text = formatBytes(file.length()),
+                                        color = colors.textMuted,
+                                        fontSize = 11.sp,
+                                        fontFamily = FontFamily.Monospace,
+                                    )
+                                }
+                                OutlinedButton(
+                                    onClick = {
+                                        onClearInstallStatus()
+                                        onInstallPackage(file.absolutePath)
+                                    },
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                ) {
+                                    Text("INSTALL", fontSize = 11.sp)
+                                }
+                            }
+                        }
+                    }
                 }
-            }
-            if (pickedFiles.size > 6) {
+
+                // Collapsible Host Options
                 Text(
-                    text = "+ ${pickedFiles.size - 6} more file(s)",
+                    text = if (showAdvancedHost) "HIDE HOST OPTIONS ▲" else "HOST OPTIONS (ENCRYPTION) ▼",
                     color = colors.textMuted,
                     fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.clickable { showAdvancedHost = !showAdvancedHost },
                 )
-            }
-        }
-
-        Spacer(Modifier.height(10.dp))
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            PrimaryButton(
-                text = if (isSending) "SENDING..." else "SEND FILES",
-                enabled = pickedFiles.isNotEmpty() && !isSending,
-                onClick = onSendFiles,
-                modifier = Modifier.weight(1f),
-            )
-            SecondaryButton(
-                text = "ATTACH USB",
-                enabled = isSending && form.adbPort.toUShortOrNull() != null,
-                onClick = {
-                    val p = form.adbPort.toUShortOrNull() ?: return@SecondaryButton
-                    onAttachUsbPipe("127.0.0.1", p)
-                },
-            )
-        }
-
-        Spacer(Modifier.height(8.dp))
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            SecondaryButton(text = "PAUSE", onClick = onPause, modifier = Modifier.weight(1f))
-            SecondaryButton(text = "RESUME", onClick = onResume, modifier = Modifier.weight(1f))
-            DangerButton(text = "CANCEL", onClick = onCancel, modifier = Modifier.weight(1f))
-        }
-    }
-
-    // Live per-pipe speed telemetry cards
-    val wifiBps = telemetry?.pipes
-        ?.filter { it.pipeKind.contains("Wi-Fi", ignoreCase = true) || it.label.contains("wifi", ignoreCase = true) }
-        ?.sumOf { it.wireBps } ?: 0.0
-    val usbBps = telemetry?.pipes
-        ?.filter { it.pipeKind.contains("USB", ignoreCase = true) || it.label.contains("usb", ignoreCase = true) || it.label.contains("adb", ignoreCase = true) }
-        ?.sumOf { it.wireBps } ?: 0.0
-    val combinedBps = telemetry?.combinedWireBps ?: lastOutcome?.combinedWireBps ?: 0.0
-    val effectiveBps = telemetry?.effectiveBps ?: lastOutcome?.effectiveBps ?: 0.0
-
-    RectCard(title = "LIVE TELEMETRY") {
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            MetricTile("WI-FI", formatMbs(wifiBps), Modifier.weight(1f))
-            MetricTile("USB (ADB)", formatMbs(usbBps), Modifier.weight(1f))
-        }
-        Spacer(Modifier.height(8.dp))
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            MetricTile("COMBINED WIRE", formatMbs(combinedBps), Modifier.weight(1f))
-            MetricTile("EFFECTIVE", formatMbs(effectiveBps), Modifier.weight(1f), highlight = true)
-        }
-
-        if (telemetry != null) {
-            Spacer(Modifier.height(10.dp))
-            KeyValueRow("State", telemetry.state)
-            KeyValueRow(
-                "Saved (Z/Δ/Dedup)",
-                "${formatBytes(telemetry.bytesSavedCompression.toLong())} / ${formatBytes(telemetry.bytesSavedDelta.toLong())} / ${formatBytes(telemetry.bytesSavedDedup.toLong())}",
-            )
-            KeyValueRow(
-                "Tail-Race / Failover / Dups",
-                "${telemetry.tailRaceWins} / ${telemetry.failoverRequeues} / ${telemetry.duplicatesDiscarded}",
-            )
-            telemetry.etaMs?.let { KeyValueRow("ETA", "${it / 1000uL}s") }
-        } else if (lastOutcome != null) {
-            Spacer(Modifier.height(10.dp))
-            KeyValueRow("Completed", "${lastOutcome.totalFiles} file(s) in ${lastOutcome.elapsedMs} ms")
-            KeyValueRow("Dedup Skipped", "${lastOutcome.dedupSkippedFiles}")
-        }
-    }
-
-    if (telemetry != null && telemetry.files.isNotEmpty()) {
-        RectCard(title = "FILE PROGRESS (${telemetry.files.size})") {
-            telemetry.files.forEachIndexed { idx, file ->
-                if (idx > 0) {
-                    Spacer(Modifier.height(8.dp))
-                    HorizontalDivider(thickness = 1.dp, color = colors.border)
-                    Spacer(Modifier.height(8.dp))
+                if (showAdvancedHost) {
+                    SectionCard(title = "DIRECT AP SECURITY") {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("Extra App Encryption on Direct AP", color = colors.textPrimary, fontSize = 12.sp)
+                                Text(
+                                    "OFF by default for max 2.4 GHz speed (WPA2/WPA3 already protects Direct AP).",
+                                    color = colors.textMuted,
+                                    fontSize = 11.sp,
+                                )
+                            }
+                            Switch(checked = encryptDirectAp, onCheckedChange = onEncryptDirectApChange)
+                        }
+                    }
                 }
-                FileProgressRow(file)
-            }
-        }
-    }
-
-    if (receivedPackages.isNotEmpty() || installStatus !is InstallStatus.Idle) {
-        InstallStatusCard(
-            installStatus = installStatus,
-            receivedPackages = receivedPackages,
-            onInstallPackage = onInstallPackage,
-            onOpenInstallPermission = onOpenInstallPermission,
-            onRefreshReceived = onRefreshReceived,
-            onClearInstallStatus = onClearInstallStatus,
-        )
-    }
-}
-
-@Composable
-private fun InstallStatusCard(
-    installStatus: InstallStatus,
-    receivedPackages: List<File>,
-    onInstallPackage: (String) -> Unit,
-    onOpenInstallPermission: () -> Unit,
-    onRefreshReceived: () -> Unit,
-    onClearInstallStatus: () -> Unit,
-) {
-    val colors = LocalRailPipeColors.current
-
-    RectCard(
-        title = "APK / SPLIT-APK INSTALLER",
-        trailing = {
-            Text(
-                text = "REFRESH",
-                color = colors.accent,
-                fontSize = 10.sp,
-                fontWeight = FontWeight.SemiBold,
-                fontFamily = FontFamily.Monospace,
-                modifier = Modifier.clickable { onRefreshReceived() },
-            )
-        },
-    ) {
-        when (installStatus) {
-            is InstallStatus.Idle -> Unit
-            is InstallStatus.Preparing -> Text("Preparing ${installStatus.label}...", color = colors.textSecondary, fontSize = 12.sp)
-            is InstallStatus.Streaming -> Text("Streaming ${installStatus.entry} from ${installStatus.label}...", color = colors.accent, fontSize = 12.sp, fontFamily = FontFamily.Monospace)
-            is InstallStatus.PendingUserAction -> Text("Confirm installation prompt for ${installStatus.label}", color = colors.warning, fontSize = 12.sp)
-            is InstallStatus.NeedsPermission -> {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
-                    Text(
-                        text = "Allow unknown app installs",
-                        color = colors.warning,
-                        fontSize = 12.sp,
-                        modifier = Modifier.weight(1f),
-                    )
-                    SecondaryButton(text = "SETTINGS", onClick = onOpenInstallPermission)
+            } else {
+                // ======================================================
+                // TAB 1: SEND FILES (6-Digit Code + Auto-Detect + Speed Test)
+                // ======================================================
+                SectionCard(title = "1. INSTANT PAIRING CODE") {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        OutlinedTextField(
+                            value = codeInput,
+                            onValueChange = { raw ->
+                                val d = raw.filter { it.isDigit() }.take(6)
+                                codeInput = if (d.length <= 3) d else "${d.substring(0, 3)}-${d.substring(3)}"
+                                codeFeedback = null
+                            },
+                            placeholder = { Text("482-917") },
+                            singleLine = true,
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                            modifier = Modifier.weight(1f),
+                            colors = OutlinedTextFieldDefaults.colors(
+                                focusedBorderColor = colors.accent,
+                                unfocusedBorderColor = colors.border,
+                            ),
+                        )
+                        Button(
+                            onClick = {
+                                val normalized = codeInput.filter { it.isDigit() }
+                                val formatted = if (normalized.length == 6) {
+                                    "${normalized.substring(0, 3)}-${normalized.substring(3)}"
+                                } else ""
+                                val hit = lanPeers.firstOrNull { it.pairingCode == formatted }
+                                if (hit != null) {
+                                    sendForm = sendForm.copy(
+                                        hostIp = hit.ip,
+                                        port = hit.port.toString(),
+                                        securityMode = hit.securityMode,
+                                        connectedName = hit.deviceName,
+                                    )
+                                    codeFeedback = "Connected to ${hit.deviceName}"
+                                } else {
+                                    onScanPeers()
+                                    codeFeedback = "Scanning for $formatted... tap Connect again in 2s."
+                                }
+                            },
+                            enabled = codeInput.filter { it.isDigit() }.length == 6,
+                        ) {
+                            Text("CONNECT")
+                        }
+                    }
+                    if (codeFeedback != null) {
+                        Spacer(Modifier.height(6.dp))
+                        Text(codeFeedback!!, color = colors.accent, fontSize = 12.sp)
+                    }
                 }
-            }
-            is InstallStatus.Success -> {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
-                    Text(installStatus.message, color = colors.success, fontSize = 12.sp, modifier = Modifier.weight(1f))
-                    Text("DISMISS", color = colors.textMuted, fontSize = 10.sp, modifier = Modifier.clickable { onClearInstallStatus() })
-                }
-            }
-            is InstallStatus.Failed -> {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
-                    Text(installStatus.message, color = colors.danger, fontSize = 12.sp, modifier = Modifier.weight(1f))
-                    Text("DISMISS", color = colors.textMuted, fontSize = 10.sp, modifier = Modifier.clickable { onClearInstallStatus() })
-                }
-            }
-        }
 
-        if (receivedPackages.isEmpty()) {
-            Text(
-                text = "Received .apk, .apks, and .xapk bundles appear here for streaming PackageInstaller installation.",
-                color = colors.textMuted,
-                fontSize = 12.sp,
-            )
-        } else {
-            Spacer(Modifier.height(6.dp))
-            receivedPackages.forEach { file ->
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(vertical = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
+                // Auto-Detected Nearby Devices
+                SectionCard(title = "NEARBY DEVICES (AUTO-DETECT)") {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
                         Text(
-                            text = file.name,
-                            color = colors.textPrimary,
-                            fontSize = 12.sp,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
+                            text = if (lanPeers.isEmpty()) "Listening on Wi-Fi..." else "${lanPeers.size} device(s) found",
+                            color = colors.textMuted,
+                            fontSize = 11.sp,
                         )
                         Text(
-                            text = formatBytes(file.length()),
+                            text = if (scanningPeers) "SCANNING..." else "REFRESH",
+                            color = colors.accent,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.clickable { onScanPeers() },
+                        )
+                    }
+                    Spacer(Modifier.height(8.dp))
+
+                    if (lanPeers.isEmpty()) {
+                        Text(
+                            text = "Open Receive / Host on the other phone on the same Wi-Fi.",
+                            color = colors.textMuted,
+                            fontSize = 12.sp,
+                        )
+                    } else {
+                        lanPeers.forEach { peer ->
+                            val isSelected = sendForm.hostIp == peer.ip
+                            val isAuto = autoConnectDevices.contains(peer.deviceName)
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(vertical = 4.dp)
+                                    .background(if (isSelected) colors.successSoft else colors.surfaceAlt)
+                                    .border(
+                                        BorderStroke(1.dp, if (isSelected) colors.success else colors.border),
+                                        RoundedCornerShape(2.dp),
+                                    )
+                                    .padding(10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(peer.deviceName, color = colors.textPrimary, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+                                    Text(
+                                        text = buildString {
+                                            append(peer.pipeKind)
+                                            if (peer.pairingCode != null) append(" • Code ${peer.pairingCode}")
+                                        },
+                                        color = colors.textMuted,
+                                        fontSize = 11.sp,
+                                        fontFamily = FontFamily.Monospace,
+                                    )
+                                }
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    Text(
+                                        text = if (isAuto) "AUTO ✓" else "AUTO",
+                                        color = if (isAuto) colors.success else colors.textMuted,
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        modifier = Modifier
+                                            .border(BorderStroke(1.dp, colors.border), RoundedCornerShape(2.dp))
+                                            .clickable { onToggleAutoConnect(peer.deviceName) }
+                                            .padding(horizontal = 6.dp, vertical = 4.dp),
+                                    )
+                                    Button(
+                                        onClick = {
+                                            sendForm = sendForm.copy(
+                                                hostIp = peer.ip,
+                                                port = peer.port.toString(),
+                                                securityMode = peer.securityMode,
+                                                connectedName = peer.deviceName,
+                                            )
+                                        },
+                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                    ) {
+                                        Text(if (isSelected) "SELECTED" else "CONNECT", fontSize = 11.sp)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Built-in Speed Test Card
+                if (sendForm.hostIp.isNotBlank()) {
+                    SectionCard(title = "2. LINK SPEED TEST (${sendForm.connectedName.ifBlank { sendForm.hostIp }})") {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = if (speedTesting) "Measuring live throughput..." else "Check approx speed before sending",
+                                color = colors.textSecondary,
+                                fontSize = 12.sp,
+                            )
+                            Button(
+                                onClick = {
+                                    onRunSpeedTest(sendForm.hostIp, sendForm.port.toIntOrNull() ?: 47200)
+                                },
+                                enabled = !speedTesting && !isSending,
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                            ) {
+                                Text(if (speedTesting) "TESTING..." else "TEST SPEED", fontSize = 11.sp)
+                            }
+                        }
+
+                        if (speedError != null) {
+                            Spacer(Modifier.height(6.dp))
+                            Text(speedError, color = colors.danger, fontSize = 12.sp)
+                        }
+
+                        if (speedResult != null) {
+                            Spacer(Modifier.height(10.dp))
+                            Text(
+                                text = String.format(Locale.US, "%.1f MB/s  •  %s", speedResult.mbPerSec, speedResult.linkSummary),
+                                color = colors.success,
+                                fontSize = 18.sp,
+                                fontWeight = FontWeight.Bold,
+                                fontFamily = FontFamily.Monospace,
+                            )
+                            Spacer(Modifier.height(4.dp))
+                            Text(
+                                text = "Est: 1 GB ~${fmtSec(speedResult.est1GbSec)}  |  5 GB ~${fmtSec(speedResult.est5GbSec)}  |  10 GB ~${fmtSec(speedResult.est10GbSec)}",
+                                color = colors.textPrimary,
+                                fontSize = 12.sp,
+                                fontFamily = FontFamily.Monospace,
+                            )
+                            Spacer(Modifier.height(4.dp))
+                            Text(speedResult.tip, color = colors.textMuted, fontSize = 11.sp)
+                        }
+                    }
+                }
+
+                // Pick & Send Files
+                SectionCard(title = "3. PICK & SEND FILES") {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(onClick = onPickFiles, enabled = !isSending, modifier = Modifier.weight(1f)) {
+                            Text("PICK FILES (${pickedFiles.size})")
+                        }
+                        if (pickedFiles.isNotEmpty() && !isSending) {
+                            OutlinedButton(onClick = onClearFiles) { Text("CLEAR") }
+                        }
+                    }
+                    if (pickedFiles.isNotEmpty()) {
+                        val total = pickedFiles.sumOf { it.sizeBytes }
+                        Spacer(Modifier.height(6.dp))
+                        Text(
+                            text = "${pickedFiles.size} file(s) selected • ${formatBytes(total)}",
+                            color = colors.textSecondary,
+                            fontSize = 12.sp,
+                            fontFamily = FontFamily.Monospace,
+                        )
+                    }
+                    Spacer(Modifier.height(10.dp))
+                    if (!isSending) {
+                        Button(
+                            onClick = { onSendFiles(sendForm) },
+                            enabled = pickedFiles.isNotEmpty() && sendForm.hostIp.isNotBlank(),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text(
+                                if (sendForm.hostIp.isBlank()) "SELECT A DEVICE FIRST"
+                                else "SEND NOW TO ${sendForm.connectedName.ifBlank { sendForm.hostIp }}",
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                        }
+                    } else {
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                            OutlinedButton(onClick = onPause, modifier = Modifier.weight(1f)) { Text("PAUSE") }
+                            OutlinedButton(onClick = onResume, modifier = Modifier.weight(1f)) { Text("RESUME") }
+                            OutlinedButton(onClick = onCancel, modifier = Modifier.weight(1f)) {
+                                Text("CANCEL", color = colors.danger)
+                            }
+                        }
+                    }
+                }
+
+                // Live Telemetry Card
+                if (telemetry != null && (isSending || telemetry.totalBytes > 0UL)) {
+                    val progress = if (telemetry.totalBytes > 0UL) {
+                        (telemetry.effectiveBytesTransferred.toFloat() / telemetry.totalBytes.toFloat()).coerceIn(0f, 1f)
+                    } else 0f
+                    SectionCard(title = "LIVE TRANSFER (${telemetry.state})") {
+                        Text(
+                            text = String.format(
+                                Locale.US,
+                                "%.1f MB/s wire  (%.1f MB/s effective)",
+                                telemetry.combinedWireBps / (1024.0 * 1024.0),
+                                telemetry.effectiveBps / (1024.0 * 1024.0),
+                            ),
+                            color = colors.textPrimary,
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.Bold,
+                            fontFamily = FontFamily.Monospace,
+                        )
+                        Spacer(Modifier.height(8.dp))
+                        LinearProgressIndicator(
+                            progress = { progress },
+                            modifier = Modifier.fillMaxWidth().height(8.dp),
+                        )
+                        Spacer(Modifier.height(6.dp))
+                        Text(
+                            text = "${formatBytes(telemetry.effectiveBytesTransferred.toLong())} / ${formatBytes(telemetry.totalBytes.toLong())}",
                             color = colors.textMuted,
                             fontSize = 11.sp,
                             fontFamily = FontFamily.Monospace,
                         )
                     }
-                    Spacer(Modifier.width(8.dp))
-                    SecondaryButton(
-                        text = "INSTALL",
-                        onClick = { onInstallPackage(file.absolutePath) },
-                    )
                 }
-            }
-        }
-    }
-}
 
-@Composable
-private fun FileProgressRow(file: FfiFileProgress) {
-    val colors = LocalRailPipeColors.current
-    val total = file.totalBytes.toDouble().coerceAtLeast(1.0)
-    val fraction = (file.transferredBytes.toDouble() / total).toFloat().coerceIn(0f, 1f)
-    val statusText = when {
-        file.dedupSkipped -> "DEDUP"
-        file.verified -> "VERIFIED"
-        file.completed -> "DONE"
-        else -> "${(fraction * 100).toInt()}%"
-    }
-    val statusColor = when {
-        file.verified || file.dedupSkipped || file.completed -> colors.success
-        else -> colors.textSecondary
-    }
-    val laneColor = if (file.lane == "A") colors.laneA else colors.laneB
-
-    Column(modifier = Modifier.fillMaxWidth()) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween,
-        ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                modifier = Modifier.weight(1f),
-            ) {
-                Box(
-                    modifier = Modifier
-                        .border(BorderStroke(1.dp, laneColor), RoundedCornerShape(2.dp))
-                        .padding(horizontal = 5.dp, vertical = 1.dp),
-                ) {
-                    Text(
-                        text = "LANE ${file.lane}",
-                        color = laneColor,
-                        fontSize = 9.sp,
-                        fontWeight = FontWeight.Bold,
-                        fontFamily = FontFamily.Monospace,
-                    )
+                if (lastOutcome != null && !isSending) {
+                    SectionCard(title = "LAST TRANSFER SUMMARY") {
+                        Text(
+                            text = "${lastOutcome.totalFiles} file(s) • ${formatBytes(lastOutcome.totalBytes.toLong())} • " +
+                                String.format(Locale.US, "%.1f MB/s effective", lastOutcome.effectiveBps / (1024.0 * 1024.0)),
+                            color = colors.success,
+                            fontSize = 12.sp,
+                            fontFamily = FontFamily.Monospace,
+                        )
+                    }
                 }
-                Spacer(Modifier.width(8.dp))
+
+                // Collapsible Advanced / Manual IP & Direct AP Section
                 Text(
-                    text = file.relPath,
-                    color = colors.textPrimary,
-                    fontSize = 12.sp,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
+                    text = if (showAdvancedSend) "HIDE ADVANCED / MANUAL IP ▲" else "ADVANCED: QR URI, DIRECT AP & MANUAL IP ▼",
+                    color = colors.textMuted,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.clickable { showAdvancedSend = !showAdvancedSend },
                 )
+                if (showAdvancedSend) {
+                    SectionCard(title = "MANUAL / OFFLINE DIRECT AP") {
+                        OutlinedTextField(
+                            value = sendForm.pairingUri,
+                            onValueChange = { sendForm = sendForm.copy(pairingUri = it) },
+                            label = { Text("Paste railpipe://pair?... URI") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        Spacer(Modifier.height(6.dp))
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedButton(onClick = {
+                                val parsed = onParseQr(sendForm.pairingUri)
+                                if (parsed != null) {
+                                    sendForm = sendForm.copy(
+                                        hostIp = parsed.hostIp,
+                                        port = parsed.port.toString(),
+                                        securityMode = parsed.securityMode,
+                                        qrSecretHex = parsed.secretHex,
+                                        ssid = parsed.ssid.orEmpty(),
+                                        passphrase = parsed.passphrase.orEmpty(),
+                                        connectedName = parsed.deviceName,
+                                    )
+                                }
+                            }) { Text("PARSE URI") }
+                            if (sendForm.ssid.isNotBlank()) {
+                                OutlinedButton(onClick = {
+                                    onJoinDirectAp(sendForm.ssid, sendForm.passphrase)
+                                }) { Text("JOIN DIRECT AP") }
+                            }
+                            if (clientApState.connected) {
+                                OutlinedButton(onClick = onDisconnectDirectAp) { Text("LEAVE AP") }
+                            }
+                        }
+                        Spacer(Modifier.height(8.dp))
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedTextField(
+                                value = sendForm.hostIp,
+                                onValueChange = { sendForm = sendForm.copy(hostIp = it) },
+                                label = { Text("Host IP") },
+                                singleLine = true,
+                                modifier = Modifier.weight(1.4f),
+                            )
+                            OutlinedTextField(
+                                value = sendForm.port,
+                                onValueChange = { sendForm = sendForm.copy(port = it) },
+                                label = { Text("Port") },
+                                singleLine = true,
+                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                modifier = Modifier.weight(0.8f),
+                            )
+                        }
+                    }
+                }
             }
-            Spacer(Modifier.width(8.dp))
-            Text(
-                text = statusText,
-                color = statusColor,
-                fontSize = 10.sp,
-                fontWeight = FontWeight.SemiBold,
-                fontFamily = FontFamily.Monospace,
-            )
         }
-        Spacer(Modifier.height(5.dp))
-        LinearProgressIndicator(
-            progress = { fraction },
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(4.dp),
-            color = if (file.completed || file.verified || file.dedupSkipped) colors.success else colors.accent,
-            trackColor = colors.bg,
-        )
-        Spacer(Modifier.height(3.dp))
-        Text(
-            text = "${formatBytes(file.transferredBytes.toLong())} / ${formatBytes(file.totalBytes.toLong())}",
-            color = colors.textMuted,
-            fontSize = 10.sp,
-            fontFamily = FontFamily.Monospace,
-        )
     }
 }
 
 @Composable
-private fun RectCard(
+private fun SectionCard(
     title: String,
-    trailing: (@Composable () -> Unit)? = null,
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val colors = LocalRailPipeColors.current
@@ -878,53 +865,30 @@ private fun RectCard(
             .border(BorderStroke(1.dp, colors.border), RoundedCornerShape(2.dp))
             .padding(14.dp),
     ) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween,
-        ) {
-            Text(
-                text = title,
-                color = colors.textMuted,
-                fontSize = 10.sp,
-                fontWeight = FontWeight.Bold,
-                fontFamily = FontFamily.Monospace,
-                letterSpacing = 0.9.sp,
-            )
-            trailing?.invoke()
-        }
-        Spacer(Modifier.height(10.dp))
+        Text(
+            text = title,
+            color = colors.textMuted,
+            fontSize = 11.sp,
+            fontWeight = FontWeight.Bold,
+            fontFamily = FontFamily.Monospace,
+            letterSpacing = 0.8.sp,
+        )
+        Spacer(Modifier.height(8.dp))
         content()
     }
 }
 
 @Composable
-private fun MetricTile(
-    label: String,
-    value: String,
-    modifier: Modifier = Modifier,
-    highlight: Boolean = false,
-) {
-    val colors = LocalRailPipeColors.current
-    Column(
-        modifier = modifier
-            .background(if (highlight) colors.accentSoft else colors.surfaceAlt, RoundedCornerShape(2.dp))
-            .border(BorderStroke(1.dp, if (highlight) colors.accent else colors.border), RoundedCornerShape(2.dp))
-            .padding(10.dp),
+private fun StatusBadge(label: String, color: Color) {
+    Box(
+        modifier = Modifier
+            .border(BorderStroke(1.dp, color), RoundedCornerShape(2.dp))
+            .padding(horizontal = 6.dp, vertical = 2.dp),
     ) {
         Text(
             text = label,
-            color = colors.textMuted,
-            fontSize = 9.sp,
-            fontWeight = FontWeight.Bold,
-            fontFamily = FontFamily.Monospace,
-            letterSpacing = 0.7.sp,
-        )
-        Spacer(Modifier.height(4.dp))
-        Text(
-            text = value,
-            color = if (highlight) colors.accent else colors.textPrimary,
-            fontSize = 17.sp,
+            color = color,
+            fontSize = 10.sp,
             fontWeight = FontWeight.Bold,
             fontFamily = FontFamily.Monospace,
         )
@@ -941,224 +905,51 @@ private fun TabSegment(
     val colors = LocalRailPipeColors.current
     Box(
         modifier = modifier
-            .background(if (selected) colors.accentSoft else colors.bg, RoundedCornerShape(2.dp))
+            .background(if (selected) colors.accent else colors.surfaceAlt, RoundedCornerShape(2.dp))
             .border(BorderStroke(1.dp, if (selected) colors.accent else colors.border), RoundedCornerShape(2.dp))
             .clickable { onClick() }
-            .padding(vertical = 8.dp),
+            .padding(vertical = 10.dp),
         contentAlignment = Alignment.Center,
     ) {
         Text(
             text = label,
-            color = if (selected) colors.accent else colors.textSecondary,
-            fontSize = 11.sp,
-            fontWeight = FontWeight.SemiBold,
+            color = if (selected) colors.accentText else colors.textSecondary,
+            fontSize = 12.sp,
+            fontWeight = FontWeight.Bold,
             fontFamily = FontFamily.Monospace,
-            maxLines = 1,
         )
     }
 }
 
 @Composable
-private fun StatusBadge(label: String, color: Color) {
+private fun BannerCard(text: String, accentColor: Color, bgColor: Color) {
     Box(
         modifier = Modifier
-            .border(BorderStroke(1.dp, color), RoundedCornerShape(2.dp))
-            .padding(horizontal = 6.dp, vertical = 2.dp),
-    ) {
-        Text(
-            text = label,
-            color = color,
-            fontSize = 9.sp,
-            fontWeight = FontWeight.Bold,
-            fontFamily = FontFamily.Monospace,
-        )
-    }
-}
-
-@Composable
-private fun NoticeBanner(
-    title: String,
-    message: String,
-    borderColor: Color,
-    bgColor: Color,
-    textColor: Color,
-) {
-    Column(
-        modifier = Modifier
             .fillMaxWidth()
-            .background(bgColor, RoundedCornerShape(2.dp))
-            .border(BorderStroke(1.dp, borderColor), RoundedCornerShape(2.dp))
-            .padding(horizontal = 12.dp, vertical = 8.dp),
+            .background(bgColor)
+            .padding(horizontal = 16.dp, vertical = 8.dp),
     ) {
-        Text(
-            text = title,
-            color = textColor,
-            fontSize = 9.sp,
-            fontWeight = FontWeight.Bold,
-            fontFamily = FontFamily.Monospace,
-        )
-        Spacer(Modifier.height(2.dp))
-        Text(
-            text = message,
-            color = textColor,
-            fontSize = 11.sp,
-            fontFamily = FontFamily.Monospace,
-        )
+        Text(text = text, color = accentColor, fontSize = 12.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
     }
-}
-
-@Composable
-private fun KeyValueRow(key: String, value: String) {
-    val colors = LocalRailPipeColors.current
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(vertical = 2.dp),
-        horizontalArrangement = Arrangement.SpaceBetween,
-    ) {
-        Text(text = key, color = colors.textMuted, fontSize = 11.sp)
-        Spacer(Modifier.width(12.dp))
-        Text(
-            text = value,
-            color = colors.textPrimary,
-            fontSize = 11.sp,
-            fontFamily = FontFamily.Monospace,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-        )
-    }
-}
-
-@Composable
-private fun CompactTextField(
-    value: String,
-    onValueChange: (String) -> Unit,
-    label: String,
-    singleLine: Boolean,
-    keyboardType: KeyboardType = KeyboardType.Text,
-    modifier: Modifier = Modifier,
-) {
-    val colors = LocalRailPipeColors.current
-    OutlinedTextField(
-        value = value,
-        onValueChange = onValueChange,
-        label = { Text(label, fontSize = 11.sp) },
-        singleLine = singleLine,
-        keyboardOptions = KeyboardOptions(keyboardType = keyboardType),
-        shape = RoundedCornerShape(2.dp),
-        colors = OutlinedTextFieldDefaults.colors(
-            focusedBorderColor = colors.accent,
-            unfocusedBorderColor = colors.borderStrong,
-            focusedLabelColor = colors.accent,
-            unfocusedLabelColor = colors.textMuted,
-            focusedTextColor = colors.textPrimary,
-            unfocusedTextColor = colors.textPrimary,
-            cursorColor = colors.accent,
-        ),
-        modifier = modifier.fillMaxWidth(),
-    )
-}
-
-@Composable
-private fun PrimaryButton(
-    text: String,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier,
-    enabled: Boolean = true,
-) {
-    val colors = LocalRailPipeColors.current
-    Button(
-        onClick = onClick,
-        enabled = enabled,
-        shape = RoundedCornerShape(2.dp),
-        colors = ButtonDefaults.buttonColors(
-            containerColor = colors.accent,
-            contentColor = colors.accentText,
-            disabledContainerColor = colors.surfaceAlt,
-            disabledContentColor = colors.textMuted,
-        ),
-        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
-        modifier = modifier,
-    ) {
-        Text(
-            text = text,
-            fontSize = 11.sp,
-            fontWeight = FontWeight.Bold,
-            fontFamily = FontFamily.Monospace,
-            maxLines = 1,
-        )
-    }
-}
-
-@Composable
-private fun SecondaryButton(
-    text: String,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier,
-    enabled: Boolean = true,
-) {
-    val colors = LocalRailPipeColors.current
-    OutlinedButton(
-        onClick = onClick,
-        enabled = enabled,
-        shape = RoundedCornerShape(2.dp),
-        border = BorderStroke(1.dp, if (enabled) colors.borderStrong else colors.border),
-        colors = ButtonDefaults.outlinedButtonColors(
-            contentColor = colors.textPrimary,
-            disabledContentColor = colors.textMuted,
-        ),
-        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
-        modifier = modifier,
-    ) {
-        Text(
-            text = text,
-            fontSize = 11.sp,
-            fontWeight = FontWeight.SemiBold,
-            fontFamily = FontFamily.Monospace,
-            maxLines = 1,
-        )
-    }
-}
-
-@Composable
-private fun DangerButton(
-    text: String,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    val colors = LocalRailPipeColors.current
-    OutlinedButton(
-        onClick = onClick,
-        shape = RoundedCornerShape(2.dp),
-        border = BorderStroke(1.dp, colors.danger),
-        colors = ButtonDefaults.outlinedButtonColors(
-            containerColor = colors.dangerSoft,
-            contentColor = colors.danger,
-        ),
-        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
-        modifier = modifier,
-    ) {
-        Text(
-            text = text,
-            fontSize = 11.sp,
-            fontWeight = FontWeight.Bold,
-            fontFamily = FontFamily.Monospace,
-            maxLines = 1,
-        )
-    }
-}
-
-private fun formatMbs(bytesPerSec: Double): String {
-    val mbs = (bytesPerSec / (1024.0 * 1024.0)).coerceAtLeast(0.0)
-    return String.format(Locale.US, "%.2f MB/s", mbs)
 }
 
 private fun formatBytes(bytes: Long): String {
-    if (bytes < 1024L) return "$bytes B"
-    val kb = bytes / 1024.0
-    if (kb < 1024.0) return String.format(Locale.US, "%.1f KB", kb)
-    val mb = kb / 1024.0
-    if (mb < 1024.0) return String.format(Locale.US, "%.2f MB", mb)
-    val gb = mb / 1024.0
-    return String.format(Locale.US, "%.2f GB", gb)
+    if (bytes <= 0L) return "0 B"
+    val kb = 1024.0
+    val mb = kb * 1024.0
+    val gb = mb * 1024.0
+    return when {
+        bytes >= gb -> String.format(Locale.US, "%.2f GB", bytes / gb)
+        bytes >= mb -> String.format(Locale.US, "%.1f MB", bytes / mb)
+        bytes >= kb -> String.format(Locale.US, "%.1f KB", bytes / kb)
+        else -> "$bytes B"
+    }
+}
+
+private fun fmtSec(sec: Double): String {
+    val s = kotlin.math.ceil(sec).toInt().coerceAtLeast(1)
+    if (s < 60) return "${s}s"
+    val m = s / 60
+    val rem = s % 60
+    return "${m}m ${rem}s"
 }

@@ -3,6 +3,8 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
 use tokio::process::Command;
 use tokio::sync::{mpsc, Mutex};
 
@@ -10,7 +12,51 @@ use railpipe_proto::DEFAULT_TCP_PORT;
 
 use crate::error::{RailPipeError, Result};
 
-/// A USB-attached Android device detected via `adb devices`.
+/// Create an `adb` Command configured with `CREATE_NO_WINDOW` on Windows
+/// so background polling never flashes a console window.
+fn adb_command() -> Command {
+#[cfg_attr(not(target_os = "windows"), allow(unused_mut))]
+    let mut cmd = Command::new("adb");
+    #[cfg(target_os = "windows")]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
+
+/// Query the local ADB daemon (`127.0.0.1:5037`) directly over TCP without spawning any subprocess.
+async fn query_adb_daemon_devices() -> Option<String> {
+    let mut stream = tokio::time::timeout(
+        Duration::from_millis(600),
+        TcpStream::connect("127.0.0.1:5037"),
+    )
+    .await
+    .ok()?
+    .ok()?;
+
+    // ADB wire protocol: 4-hex-char length + "host:devices-l" (14 = 0x000e)
+    stream.write_all(b"000ehost:devices-l").await.ok()?;
+    let mut status = [0u8; 4];
+    stream.read_exact(&mut status).await.ok()?;
+    if &status != b"OKAY" {
+        return None;
+    }
+    let mut len_hex = [0u8; 4];
+    stream.read_exact(&mut len_hex).await.ok()?;
+    let len_str = std::str::from_utf8(&len_hex).ok()?;
+    let payload_len = usize::from_str_radix(len_str, 16).ok()?;
+    if payload_len > 1024 * 1024 {
+        return None;
+    }
+    let mut buf = vec![0u8; payload_len];
+    if payload_len > 0 {
+        stream.read_exact(&mut buf).await.ok()?;
+    }
+    Some(String::from_utf8_lossy(&buf).into_owned())
+}
+
+/// A USB-attached Android device detected via ADB.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AdbDevice {
     pub serial: String,
@@ -32,7 +78,7 @@ impl AdbForward {
     }
 
     pub async fn remove(&self) -> Result<()> {
-        let output = Command::new("adb")
+        let output = adb_command()
             .args([
                 "-s",
                 &self.serial,
@@ -47,7 +93,9 @@ impl AdbForward {
             .map_err(|e| RailPipeError::Adb(format!("failed to invoke adb: {e}")))?;
         if !output.status.success() {
             let err = String::from_utf8_lossy(&output.stderr);
-            return Err(RailPipeError::Adb(format!("adb forward --remove failed: {err}")));
+            return Err(RailPipeError::Adb(format!(
+                "adb forward --remove failed: {err}"
+            )));
         }
         Ok(())
     }
@@ -60,7 +108,7 @@ pub enum AdbEvent {
     Detached(String),
 }
 
-/// Embedded ADB multi-stream forwarder & USB hot-plug watcher.
+/// Embedded ADB multi-stream forwarder & silent USB hot-plug watcher.
 pub struct AdbWatcher {
     device_port: u16,
     base_local_port: u16,
@@ -82,9 +130,14 @@ impl AdbWatcher {
         }
     }
 
-    /// Execute `adb devices -l` and return currently authorized devices.
+    /// Return currently attached ADB devices.
+    /// Uses direct TCP to `127.0.0.1:5037` first (zero subprocesses, zero window flashes),
+    /// falling back to hidden `adb devices -l` only if the daemon is not running yet.
     pub async fn list_devices() -> Result<Vec<AdbDevice>> {
-        let output = Command::new("adb")
+        if let Some(text) = query_adb_daemon_devices().await {
+            return Ok(parse_adb_devices_output(&text));
+        }
+        let output = adb_command()
             .args(["devices", "-l"])
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -101,7 +154,7 @@ impl AdbWatcher {
 
     /// Create an `adb -s <serial> forward tcp:<local> tcp:<device>` tunnel.
     pub async fn setup_forward(&self, serial: &str, local_port: u16) -> Result<AdbForward> {
-        let output = Command::new("adb")
+        let output = adb_command()
             .args([
                 "-s",
                 serial,
@@ -125,11 +178,22 @@ impl AdbWatcher {
             local_port,
             device_port: self.device_port,
         };
-        self.active.lock().await.insert(serial.to_string(), fwd.clone());
+        self.active
+            .lock()
+            .await
+            .insert(serial.to_string(), fwd.clone());
         Ok(fwd)
     }
 
-    /// Start background polling for USB hot-plug attach/detach events.
+    /// Remove all tracked ADB port forwards cleanly (e.g., on app shutdown).
+    pub async fn remove_all_forwards(&self) {
+        let all: Vec<AdbForward> = self.active.lock().await.drain().map(|(_, f)| f).collect();
+        for fwd in all {
+            let _ = fwd.remove().await;
+        }
+    }
+
+    /// Start background polling for USB hot-plug attach/detach events (completely silent on Windows).
     pub fn spawn_watcher(&self, poll_interval: Duration) -> mpsc::UnboundedReceiver<AdbEvent> {
         let (tx, rx) = mpsc::unbounded_channel();
         let active = self.active.clone();
@@ -152,7 +216,7 @@ impl AdbWatcher {
                         if !already {
                             let local_port = next_port;
                             next_port = next_port.wrapping_add(1).max(base_local_port);
-                            let res = Command::new("adb")
+                            let res = adb_command()
                                 .args([
                                     "-s",
                                     serial,
@@ -207,9 +271,12 @@ impl AdbWatcher {
 
 pub fn parse_adb_devices_output(text: &str) -> Vec<AdbDevice> {
     let mut devices = Vec::new();
-    for line in text.lines().skip(1) {
+    for line in text.lines() {
         let trimmed = line.trim();
-        if trimmed.is_empty() {
+        if trimmed.is_empty()
+            || trimmed.starts_with("List of devices")
+            || trimmed.starts_with('*')
+        {
             continue;
         }
         let mut parts = trimmed.split_whitespace();
@@ -234,6 +301,8 @@ mod tests {
     #[test]
     fn parses_adb_devices_l_output() {
         let sample = "\
+* daemon not running; starting now at tcp:5037
+* daemon started successfully
 List of devices attached
 R5CW30ABCDE            device product:dm3qxxx model:SM_S918B device:dm3q transport_id:1
 emulator-5554          offline transport_id:2
@@ -244,5 +313,14 @@ emulator-5554          offline transport_id:2
         assert_eq!(devs[0].state, "device");
         assert_eq!(devs[0].model.as_deref(), Some("SM_S918B"));
         assert_eq!(devs[1].state, "offline");
+    }
+
+    #[test]
+    fn parses_daemon_socket_devices_output() {
+        let sample = "R5CW30ABCDE            device model:Pixel_9 transport_id:1\n";
+        let devs = parse_adb_devices_output(sample);
+        assert_eq!(devs.len(), 1);
+        assert_eq!(devs[0].serial, "R5CW30ABCDE");
+        assert_eq!(devs[0].model.as_deref(), Some("Pixel_9"));
     }
 }

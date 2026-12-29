@@ -12,9 +12,11 @@ echo ============================================================
 echo.
 echo   [1] Preflight Check
 echo   [2] Run Core Benchmarks
-echo   [3] Launch Windows App
-echo   [4] Build ^& ADB-Install Android APK
+echo   [3] Launch Windows App (Dev)
+echo   [4] Build ^& ADB-Install Android APK (Rebuilds Rust .so)
 echo   [5] Run Full Test Suite
+echo   [6] Install iperf3 (WinGet)
+echo   [7] Build Windows Release App
 echo   [Q] Quit
 echo.
 set /p "CHOICE=Select option: "
@@ -24,6 +26,8 @@ if /i "%CHOICE%"=="2" goto bench
 if /i "%CHOICE%"=="3" goto windows
 if /i "%CHOICE%"=="4" goto android
 if /i "%CHOICE%"=="5" goto tests
+if /i "%CHOICE%"=="6" goto install_iperf3
+if /i "%CHOICE%"=="7" goto build_windows
 if /i "%CHOICE%"=="Q" goto end
 echo Invalid choice.
 timeout /t 2 >nul
@@ -32,6 +36,12 @@ goto menu
 :preflight
 cls
 powershell -ExecutionPolicy Bypass -File "%~dp0scripts\preflight.ps1"
+pause
+goto menu
+
+:install_iperf3
+cls
+powershell -ExecutionPolicy Bypass -File "%~dp0scripts\preflight.ps1" -InstallIperf3
 pause
 goto menu
 
@@ -56,6 +66,18 @@ if not exist "node_modules" (
 )
 echo Launching RailPipe Windows app (Tauri dev)...
 call npx tauri dev
+popd
+pause
+goto menu
+
+:build_windows
+cls
+pushd "%~dp0desktop"
+if not exist "node_modules" (
+    call npm install
+)
+echo Building RailPipe Windows release installer...
+call npx tauri build
 popd
 pause
 goto menu

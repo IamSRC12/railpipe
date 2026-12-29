@@ -7,15 +7,15 @@ use std::time::{Duration, Instant};
 use parking_lot::Mutex;
 use railpipe_core::pairing::generate_pairing_info;
 use railpipe_core::proto::{
-    DEFAULT_RING_BUFFER_BYTES, DEFAULT_TCP_PORT, LaneKind, PairingInfo, PipeKind, SecurityMode,
-    TELEMETRY_INTERVAL_MS, TelemetrySnapshot, TransferState,
+    DEFAULT_RING_BUFFER_BYTES, DEFAULT_TCP_PORT, Frame, LaneKind, MsgType, PairingInfo, PipeKind,
+    SecurityMode, TELEMETRY_INTERVAL_MS, TelemetrySnapshot, TransferState,
 };
 use railpipe_core::session::{
     InputFileSpec, RailPipeReceiver, RailPipeSender, ReceiverSessionState, SessionConfig,
     SessionController,
 };
 use railpipe_core::transport::tcp::{TcpListenerHost, TcpTransport};
-use railpipe_core::Transport;
+use railpipe_core::{DiscoveryService, Transport};
 use tokio::runtime::Runtime;
 use tokio::sync::oneshot;
 
@@ -322,47 +322,88 @@ impl RailPipeEngine {
         let receiver_slot = self.active_receiver.clone();
         let dev_name = self.device_name.clone();
         let security_mode = pairing.security_mode;
+        let pairing_code = pairing.pairing_code();
+        let advertised_pipe = if pairing.band_ghz.as_deref() == Some("2.4") {
+            PipeKind::Wifi24
+        } else {
+            PipeKind::Wifi5
+        };
 
         self.runtime.spawn(async move {
             let mut pipe_counter = 1u64;
+            let mut beacon_tick = tokio::time::interval(Duration::from_millis(1500));
+            let session_hint = Some(format!("CODE:{pairing_code}"));
             loop {
                 tokio::select! {
                     _ = &mut rx => break,
-                    accept_res = listener.accept(pipe_counter, PipeKind::Wifi5, format!("rx-pipe-{pipe_counter}")) => {
+                    _ = beacon_tick.tick() => {
+                        let _ = DiscoveryService::broadcast_beacon(
+                            &dev_name,
+                            port,
+                            advertised_pipe,
+                            security_mode,
+                            session_hint.clone(),
+                            None,
+                        ).await;
+                    }
+                    accept_res = listener.accept(pipe_counter, advertised_pipe, format!("rx-pipe-{pipe_counter}")) => {
                         let Ok(transport) = accept_res else { break; };
                         let transport: Arc<dyn Transport> = Arc::new(transport);
                         pipe_counter += 1;
-                        let existing = receiver_slot.lock().clone();
-                        if let Some(state) = existing {
-                            let st = state.clone();
-                            tokio::spawn(async move {
-                                let _ = RailPipeReceiver::serve_attached_pipe(
-                                    transport,
-                                    st,
-                                    DEFAULT_RING_BUFFER_BYTES,
-                                ).await;
-                            });
-                        } else {
-                            let cfg = SessionConfig {
-                                device_name: dev_name.clone(),
-                                security_mode,
-                                qr_secret: Some(qr_secret),
-                                ..Default::default()
+
+                        let receiver_slot = receiver_slot.clone();
+                        let dest = dest.clone();
+                        let dev_name = dev_name.clone();
+                        tokio::spawn(async move {
+                            let Ok(first_frame) = transport.recv_frame().await else {
+                                return;
                             };
-                            match RailPipeReceiver::accept_primary(transport, dest.clone(), cfg).await {
-                                Ok((state, handle)) => {
-                                    *receiver_slot.lock() = Some(state);
-                                    let slot_clear = receiver_slot.clone();
-                                    tokio::spawn(async move {
-                                        let _ = handle.await;
-                                        *slot_clear.lock() = None;
-                                    });
+                            match first_frame.msg_type {
+                                MsgType::SpeedTestStart => {
+                                    let _ = RailPipeReceiver::serve_speed_test(transport, first_frame).await;
                                 }
-                                Err(e) => {
-                                    tracing::warn!(error = %e, "primary accept failed");
+                                MsgType::Ping => {
+                                    let _ = transport
+                                        .send_frame(&Frame::new(MsgType::Pong, 0, 0, first_frame.payload))
+                                        .await;
                                 }
+                                MsgType::AttachPipe => {
+                                    let existing = receiver_slot.lock().clone();
+                                    if let Some(st) = existing {
+                                        let _ = RailPipeReceiver::serve_attached_pipe_with_first_frame(
+                                            transport,
+                                            first_frame,
+                                            st,
+                                            DEFAULT_RING_BUFFER_BYTES,
+                                        ).await;
+                                    }
+                                }
+                                MsgType::Hello => {
+                                    let cfg = SessionConfig {
+                                        device_name: dev_name,
+                                        security_mode,
+                                        qr_secret: Some(qr_secret),
+                                        ..Default::default()
+                                    };
+                                    match RailPipeReceiver::accept_primary_with_first_frame(
+                                        transport,
+                                        first_frame,
+                                        dest,
+                                        cfg,
+                                    ).await {
+                                        Ok((state, handle)) => {
+                                            *receiver_slot.lock() = Some(state);
+                                            let _ = handle.await;
+                                            *receiver_slot.lock() = None;
+                                        }
+                                        Err(e) => {
+                                            tracing::warn!(error = %e, "primary accept failed");
+                                        }
+                                    }
+                                }
+                                _ => {}
                             }
-                        }
+                        });
                     }
                 }
             }

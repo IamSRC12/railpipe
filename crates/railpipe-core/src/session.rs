@@ -11,7 +11,8 @@ use railpipe_proto::{
     AttachPipeAck, AttachPipeMsg, CHUNK_SIZE_LARGE, ChunkAckMsg, ChunkRejectMsg,
     DEFAULT_RING_BUFFER_BYTES, FileEntry, FileProgress, FileResumeState, FRAME_HEADER_LEN, Frame,
     FrameFlags, HandshakeAck, HandshakeHello, LaneKind, ManifestAck, MsgType, PROTOCOL_VERSION,
-    SecurityMode, TELEMETRY_INTERVAL_MS, TelemetrySnapshot, TransferManifest, TransferState,
+    SecurityMode, SpeedTestResultMsg, SpeedTestStartMsg, TELEMETRY_INTERVAL_MS,
+    TelemetrySnapshot, TransferManifest, TransferState,
 };
 
 use crate::compression::{codec_to_flag, compress_batch, decompress, select_codec};
@@ -236,6 +237,19 @@ impl RailPipeSender {
         let start = Instant::now();
         controller.telemetry.lock().state = TransferState::Connecting;
 
+        // Immediately wrap any detached Android RawFds into RAII handles so an early
+        // handshake or network failure never leaks OS file descriptors.
+        let mut fd_handles: HashMap<u32, RandomAccessFile> = HashMap::new();
+        for (idx, spec) in files.iter().enumerate() {
+            if spec.path.is_none() {
+                if let Some(fd) = spec.raw_fd {
+                    let file_id = (idx + 1) as u32;
+                    let raf = unsafe { RandomAccessFile::from_detached_raw_fd(fd, None)? };
+                    fd_handles.insert(file_id, raf);
+                }
+            }
+        }
+
         // 1. Handshake (X25519 + security negotiation)
         let client_kp = EphemeralKeyPair::generate();
         let client_nonce = random_bytes::<16>();
@@ -273,7 +287,6 @@ impl RailPipeSender {
         // 2. Scan files, compute 3-point entropy & BLAKE3 hashes, classify Lane A vs Lane B
         let mut entries = Vec::with_capacity(files.len());
         let mut file_sources: HashMap<u32, InputFileSpec> = HashMap::with_capacity(files.len());
-        let mut fd_handles: HashMap<u32, RandomAccessFile> = HashMap::new();
         let mut total_bytes = 0u64;
 
         for (idx, spec) in files.into_iter().enumerate() {
@@ -290,8 +303,10 @@ impl RailPipeSender {
                     let ent = sample_file_entropy(p, sz)?;
                     (sz, h, ent)
                 }
-            } else if let Some(fd) = spec.raw_fd {
-                let raf = unsafe { RandomAccessFile::from_detached_raw_fd(fd, None)? };
+            } else if spec.raw_fd.is_some() {
+                let raf = fd_handles
+                    .get(&file_id)
+                    .ok_or_else(|| RailPipeError::Protocol("missing adopted raw_fd handle".into()))?;
                 let sz = raf.len()?;
                 let h = raf.compute_blake3(sz)?;
                 let ent = if sz >= railpipe_proto::LANE_A_MAX_FILE_BYTES {
@@ -314,7 +329,6 @@ impl RailPipeSender {
                 } else {
                     0.0
                 };
-                fd_handles.insert(file_id, raf);
                 (sz, h, ent)
             } else {
                 return Err(RailPipeError::Protocol("InputFileSpec missing path and raw_fd".into()));
@@ -678,6 +692,50 @@ impl RailPipeSender {
     pub fn prepare_delta_for_file(new_bytes: &[u8], basis: Option<&[u8]>) -> (Vec<u8>, bool, u64) {
         prepare_lane_a_payload(new_bytes, basis)
     }
+    /// Run a zero-disk RAM-to-socket speed probe over a single connected pipe.
+    pub async fn run_pipe_speed_test(
+        pipe: Arc<dyn Transport>,
+        duration_ms: u64,
+    ) -> Result<SpeedTestResultMsg> {
+        let clamped_ms = duration_ms.clamp(500, 10_000);
+        let chunk_size: u32 = 256 * 1024; // 256 KiB bursts for snappy measurement
+        let start_msg = SpeedTestStartMsg {
+            duration_ms: clamped_ms,
+            chunk_size,
+            pipe_kind: pipe.pipe_kind(),
+        };
+        pipe.send_frame(&Frame::new(
+            MsgType::SpeedTestStart,
+            0,
+            0,
+            serde_json::to_vec(&start_msg)?,
+        ))
+        .await?;
+
+        let payload = vec![0x5Au8; chunk_size as usize];
+        let deadline = Instant::now() + Duration::from_millis(clamped_ms);
+        let mut seq = 0u32;
+        while Instant::now() < deadline {
+            let frame = Frame::new(MsgType::SpeedTestChunk, 0, seq, payload.clone());
+            pipe.send_frame(&frame).await?;
+            seq = seq.wrapping_add(1);
+        }
+        // Signal end of burst
+        pipe.send_frame(&Frame::new(MsgType::SpeedTestResult, 0, seq, Vec::new()))
+            .await?;
+
+        let reply = tokio::time::timeout(Duration::from_secs(5), pipe.recv_frame())
+            .await
+            .map_err(|_| RailPipeError::Protocol("speed test reply timed out".into()))??;
+        if reply.msg_type != MsgType::SpeedTestResult {
+            return Err(RailPipeError::Protocol(
+                "expected SpeedTestResult reply".into(),
+            ));
+        }
+        let result: SpeedTestResultMsg = serde_json::from_slice(&reply.payload)?;
+        Ok(result)
+    }
+
 }
 
 /// Shared state on the receiver side so multiple simultaneous pipes commit safely out-of-order.
@@ -724,8 +782,13 @@ impl ReceiverSessionState {
     }
 
     /// Verify and rename completed `.part` files into their final destination paths.
+    /// Drains and drops file handles before `fs::rename` so Windows never hits ERROR_SHARING_VIOLATION.
     pub fn finalize_completed_files(&self) -> Result<()> {
-        let slots: Vec<Arc<ReceiverFileSlot>> = self.files.lock().values().cloned().collect();
+        let slots: Vec<Arc<ReceiverFileSlot>> = {
+            let mut map = self.files.lock();
+            map.drain().map(|(_, slot)| slot).collect()
+        };
+        let mut pending_renames: Vec<(PathBuf, PathBuf)> = Vec::new();
         for slot in slots {
             let all_done = slot.meta.lock().meta.all_complete();
             if all_done {
@@ -739,14 +802,20 @@ impl ReceiverSessionState {
                     });
                 }
                 slot.meta.lock().remove_file();
-                drop(slot.raf.clone());
                 if slot.part_path != slot.final_path {
-                    if let Some(parent) = slot.final_path.parent() {
-                        fs::create_dir_all(parent)?;
-                    }
-                    fs::rename(&slot.part_path, &slot.final_path)?;
+                    pending_renames.push((slot.part_path.clone(), slot.final_path.clone()));
                 }
             }
+            // `slot` drops at end of loop iteration, releasing the OS file handle cleanly.
+        }
+        for (part_path, final_path) in pending_renames {
+            if let Some(parent) = final_path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            if final_path.exists() {
+                let _ = fs::remove_file(&final_path);
+            }
+            fs::rename(&part_path, &final_path)?;
         }
         Ok(())
     }
@@ -758,15 +827,65 @@ pub struct RailPipeReceiver;
 impl RailPipeReceiver {
     /// Handle an incoming primary connection handshake + manifest + multi-pipe chunk reception.
     /// Returns the shared `Arc<ReceiverSessionState>` so additional listener accepts can attach via `serve_attached_pipe()`.
+    /// Serve an incoming zero-disk RAM speed-test probe (works concurrently across multiple pipes).
+    pub async fn serve_speed_test(
+        pipe: Arc<dyn Transport>,
+        start_frame: Frame,
+    ) -> Result<SpeedTestResultMsg> {
+        let start_msg: SpeedTestStartMsg = serde_json::from_slice(&start_frame.payload)?;
+        let started = Instant::now();
+        let mut bytes_received = 0u64;
+        loop {
+            let frame = match tokio::time::timeout(Duration::from_secs(6), pipe.recv_frame()).await
+            {
+                Ok(Ok(f)) => f,
+                _ => break,
+            };
+            match frame.msg_type {
+                MsgType::SpeedTestChunk => {
+                    bytes_received += frame.wire_len() as u64;
+                }
+                MsgType::SpeedTestResult => break,
+                _ => break,
+            }
+        }
+        let elapsed_ms = started.elapsed().as_millis().max(1) as u64;
+        let wire_bps = (bytes_received as f64) / (elapsed_ms as f64 / 1000.0);
+        let result = SpeedTestResultMsg {
+            bytes_received,
+            elapsed_ms,
+            wire_bps,
+            pipe_kind: start_msg.pipe_kind,
+        };
+        let _ = pipe
+            .send_frame(&Frame::new(
+                MsgType::SpeedTestResult,
+                0,
+                0,
+                serde_json::to_vec(&result)?,
+            ))
+            .await;
+        Ok(result)
+    }
+
     pub async fn accept_primary(
         primary_pipe: Arc<dyn Transport>,
+        dest_dir: PathBuf,
+        config: SessionConfig,
+    ) -> Result<(Arc<ReceiverSessionState>, tokio::task::JoinHandle<Result<()>>)> {
+        let hello_frame = primary_pipe.recv_frame().await?;
+        Self::accept_primary_with_first_frame(primary_pipe, hello_frame, dest_dir, config).await
+    }
+
+    pub async fn accept_primary_with_first_frame(
+        primary_pipe: Arc<dyn Transport>,
+        hello_frame: Frame,
         dest_dir: PathBuf,
         config: SessionConfig,
     ) -> Result<(Arc<ReceiverSessionState>, tokio::task::JoinHandle<Result<()>>)> {
         fs::create_dir_all(&dest_dir)?;
 
         // 1. Handshake
-        let hello_frame = primary_pipe.recv_frame().await?;
         if hello_frame.msg_type != MsgType::Hello {
             return Err(RailPipeError::Protocol("expected Hello".into()));
         }
@@ -903,6 +1022,15 @@ impl RailPipeReceiver {
         ring_buffer_bytes: usize,
     ) -> Result<()> {
         let frame = pipe.recv_frame().await?;
+        Self::serve_attached_pipe_with_first_frame(pipe, frame, state, ring_buffer_bytes).await
+    }
+
+    pub async fn serve_attached_pipe_with_first_frame(
+        pipe: Arc<dyn Transport>,
+        frame: Frame,
+        state: Arc<ReceiverSessionState>,
+        ring_buffer_bytes: usize,
+    ) -> Result<()> {
         if frame.msg_type != MsgType::AttachPipe {
             return Err(RailPipeError::Protocol("expected AttachPipe".into()));
         }

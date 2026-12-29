@@ -1,9 +1,12 @@
 use std::net::{IpAddr, SocketAddr};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use socket2::{Domain, Protocol, Socket, Type};
 use tokio::net::UdpSocket;
 
-use railpipe_proto::{DEFAULT_DISCOVERY_PORT, DiscoveryBeacon, PROTOCOL_VERSION, PipeKind, SecurityMode};
+use railpipe_proto::{
+    DEFAULT_DISCOVERY_PORT, DiscoveryBeacon, PROTOCOL_VERSION, PipeKind, SecurityMode,
+};
 
 use crate::error::Result;
 
@@ -14,11 +17,20 @@ pub struct DiscoveredPeer {
     pub beacon: DiscoveryBeacon,
 }
 
+fn bind_reusable_udp(port: u16) -> std::io::Result<UdpSocket> {
+    let sock = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
+    sock.set_reuse_address(true)?;
+    sock.set_nonblocking(true)?;
+    let addr = SocketAddr::from(([0, 0, 0, 0], port));
+    sock.bind(&addr.into())?;
+    UdpSocket::from_std(sock.into())
+}
+
 /// UDP LAN beacon discovery service (zero-cloud local network peer discovery).
 pub struct DiscoveryService;
 
 impl DiscoveryService {
-    /// Broadcast a single discovery beacon to `255.255.255.255:<port>`.
+    /// Broadcast a single discovery beacon to `255.255.255.255:<port>` (plus local interface subnet if determinable).
     pub async fn broadcast_beacon(
         device_name: &str,
         tcp_port: u16,
@@ -50,10 +62,13 @@ impl DiscoveryService {
         Ok(())
     }
 
-    /// Listen on UDP `0.0.0.0:<port>` for peers for `timeout` duration.
-    pub async fn scan_peers(timeout: Duration, discovery_port: Option<u16>) -> Result<Vec<DiscoveredPeer>> {
+    /// Listen on UDP `0.0.0.0:<port>` (with SO_REUSEADDR) for peers for `timeout` duration.
+    pub async fn scan_peers(
+        timeout: Duration,
+        discovery_port: Option<u16>,
+    ) -> Result<Vec<DiscoveredPeer>> {
         let port = discovery_port.unwrap_or(DEFAULT_DISCOVERY_PORT);
-        let socket = UdpSocket::bind(SocketAddr::from(([0, 0, 0, 0], port))).await?;
+        let socket = bind_reusable_udp(port)?;
         let mut peers = Vec::new();
         let mut buf = vec![0u8; 4096];
         let deadline = tokio::time::Instant::now() + timeout;
@@ -66,15 +81,17 @@ impl DiscoveryService {
             match tokio::time::timeout(remaining, socket.recv_from(&mut buf)).await {
                 Ok(Ok((n, src))) => {
                     if let Ok(beacon) = serde_json::from_slice::<DiscoveryBeacon>(&buf[..n]) {
-                        if beacon.protocol_version == PROTOCOL_VERSION
-                            && !peers.iter().any(|p: &DiscoveredPeer| {
+                        if beacon.protocol_version == PROTOCOL_VERSION {
+                            if let Some(existing) = peers.iter_mut().find(|p: &&mut DiscoveredPeer| {
                                 p.addr == src.ip() && p.beacon.tcp_port == beacon.tcp_port
-                            })
-                        {
-                            peers.push(DiscoveredPeer {
-                                addr: src.ip(),
-                                beacon,
-                            });
+                            }) {
+                                existing.beacon = beacon;
+                            } else {
+                                peers.push(DiscoveredPeer {
+                                    addr: src.ip(),
+                                    beacon,
+                                });
+                            }
                         }
                     }
                 }

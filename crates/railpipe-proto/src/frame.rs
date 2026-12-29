@@ -43,6 +43,9 @@ pub enum MsgType {
     Pong = 0x11,
     Cancel = 0x12,
     Error = 0x13,
+    SpeedTestStart = 0x14,
+    SpeedTestChunk = 0x15,
+    SpeedTestResult = 0x16,
 }
 
 impl TryFrom<u8> for MsgType {
@@ -69,6 +72,9 @@ impl TryFrom<u8> for MsgType {
             0x11 => Ok(Self::Pong),
             0x12 => Ok(Self::Cancel),
             0x13 => Ok(Self::Error),
+            0x14 => Ok(Self::SpeedTestStart),
+            0x15 => Ok(Self::SpeedTestChunk),
+            0x16 => Ok(Self::SpeedTestResult),
             other => Err(FrameError::UnknownMsgType(other)),
         }
     }

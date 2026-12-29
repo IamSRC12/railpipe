@@ -266,3 +266,18 @@ pub struct TelemetrySnapshot {
     pub files: Vec<FileProgress>,
     pub error_message: Option<String>,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SpeedTestStartMsg {
+    pub duration_ms: u64,
+    pub chunk_size: u32,
+    pub pipe_kind: PipeKind,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SpeedTestResultMsg {
+    pub bytes_received: u64,
+    pub elapsed_ms: u64,
+    pub wire_bps: f64,
+    pub pipe_kind: PipeKind,
+}

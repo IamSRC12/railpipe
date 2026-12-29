@@ -109,12 +109,40 @@ impl PairingInfo {
             .map_err(|_| PairingError::InvalidUri("sid must be 16 bytes".into()))
     }
 
+    /// Human-friendly 6-digit pairing code derived deterministically from `session_id_hex`.
+    pub fn pairing_code(&self) -> String {
+        pairing_code_from_session_hex(&self.session_id_hex)
+    }
+
     pub fn secret_bytes(&self) -> Result<[u8; 32], PairingError> {
         let bytes = hex::decode(&self.secret_hex)?;
         bytes
             .try_into()
             .map_err(|_| PairingError::InvalidUri("sec must be 32 bytes".into()))
     }
+}
+
+
+/// Strip non-digit characters from user-entered pairing codes (e.g. "482-917" -> "482917").
+pub fn normalize_pairing_code(input: &str) -> String {
+    input.chars().filter(|c| c.is_ascii_digit()).collect()
+}
+
+/// Derive a deterministic human-friendly 6-digit pairing code ("XXX-XXX") from a session ID hex.
+pub fn pairing_code_from_session_hex(session_id_hex: &str) -> String {
+    let bytes = hex::decode(session_id_hex).unwrap_or_default();
+    let val = if bytes.len() >= 4 {
+        u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
+    } else {
+        let mut h: u32 = 2166136261;
+        for b in session_id_hex.as_bytes() {
+            h ^= *b as u32;
+            h = h.wrapping_mul(16777619);
+        }
+        h
+    };
+    let code = val % 1_000_000;
+    format!("{:03}-{:03}", code / 1000, code % 1000)
 }
 
 #[cfg(test)]
