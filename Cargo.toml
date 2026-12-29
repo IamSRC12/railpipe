@@ -34,7 +34,7 @@ hmac = "0.12"
 rand = "0.8"
 hex = "0.4"
 tracing = "0.1"
-uniffi = { version = "0.28", features = ["cli"] }
+uniffi = { version = "0.33", features = ["cli"] }
 clap = { version = "4.5", features = ["derive"] }
 tempfile = "3.14"
 walkdir = "2.5"
