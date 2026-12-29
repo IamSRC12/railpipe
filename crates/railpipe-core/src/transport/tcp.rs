@@ -11,8 +11,8 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Mutex;
 
 use railpipe_proto::{
-    DEFAULT_SOCKET_BUF_BYTES, FRAME_HEADER_LEN, FRAME_TRAILER_LEN, Frame, FrameError, PipeKind,
-    frame::constant_time_eq,
+    frame::constant_time_eq, Frame, FrameError, PipeKind, DEFAULT_SOCKET_BUF_BYTES,
+    FRAME_HEADER_LEN, FRAME_TRAILER_LEN,
 };
 
 use crate::error::{RailPipeError, Result};
@@ -71,7 +71,13 @@ impl TcpTransport {
         label: impl Into<String>,
     ) -> Result<Self> {
         let stream = TcpStream::connect(addr).await?;
-        Self::from_stream(stream, pipe_id, pipe_kind, label.into(), DEFAULT_SOCKET_BUF_BYTES)
+        Self::from_stream(
+            stream,
+            pipe_id,
+            pipe_kind,
+            label.into(),
+            DEFAULT_SOCKET_BUF_BYTES,
+        )
     }
 
     pub fn peer_addr(&self) -> SocketAddr {
@@ -197,8 +203,19 @@ impl TcpListenerHost {
         self.local_addr
     }
 
-    pub async fn accept(&self, pipe_id: u64, pipe_kind: PipeKind, label: impl Into<String>) -> Result<TcpTransport> {
+    pub async fn accept(
+        &self,
+        pipe_id: u64,
+        pipe_kind: PipeKind,
+        label: impl Into<String>,
+    ) -> Result<TcpTransport> {
         let (stream, _) = self.listener.accept().await?;
-        TcpTransport::from_stream(stream, pipe_id, pipe_kind, label.into(), DEFAULT_SOCKET_BUF_BYTES)
+        TcpTransport::from_stream(
+            stream,
+            pipe_id,
+            pipe_kind,
+            label.into(),
+            DEFAULT_SOCKET_BUF_BYTES,
+        )
     }
 }

@@ -12,7 +12,7 @@ use sha2::Sha256;
 use x25519_dalek::{PublicKey, StaticSecret};
 
 use railpipe_proto::{
-    frame::constant_time_eq, AEAD_NONCE_LEN, FRAME_HEADER_LEN, PipeKind, SecurityMode,
+    frame::constant_time_eq, PipeKind, SecurityMode, AEAD_NONCE_LEN, FRAME_HEADER_LEN,
 };
 
 use crate::error::{RailPipeError, Result};
@@ -196,8 +196,8 @@ pub fn compute_attach_hmac(
     session_id: &[u8; 16],
     pipe_kind: PipeKind,
 ) -> [u8; 32] {
-    let mut mac = <HmacSha256 as Mac>::new_from_slice(attach_secret)
-        .expect("HMAC accepts any key length");
+    let mut mac =
+        <HmacSha256 as Mac>::new_from_slice(attach_secret).expect("HMAC accepts any key length");
     mac.update(session_id);
     mac.update(&[pipe_kind as u8]);
     let result = mac.finalize().into_bytes();
@@ -228,8 +228,22 @@ mod tests {
 
         let cn = [1u8; 16];
         let hn = [2u8; 16];
-        let client = SessionCrypto::derive(SecurityMode::SharedLanEncrypted, c_shared, cn, hn, None, false);
-        let host = SessionCrypto::derive(SecurityMode::SharedLanEncrypted, h_shared, cn, hn, None, true);
+        let client = SessionCrypto::derive(
+            SecurityMode::SharedLanEncrypted,
+            c_shared,
+            cn,
+            hn,
+            None,
+            false,
+        );
+        let host = SessionCrypto::derive(
+            SecurityMode::SharedLanEncrypted,
+            h_shared,
+            cn,
+            hn,
+            None,
+            true,
+        );
 
         let header = [0x42u8; FRAME_HEADER_LEN];
         let plain = b"zero-cloud multi-path chunk payload";

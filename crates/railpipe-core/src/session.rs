@@ -8,23 +8,23 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 use parking_lot::Mutex;
 
 use railpipe_proto::{
-    AttachPipeAck, AttachPipeMsg, CHUNK_SIZE_LARGE, ChunkAckMsg, ChunkRejectMsg,
-    DEFAULT_RING_BUFFER_BYTES, FileEntry, FileProgress, FileResumeState, FRAME_HEADER_LEN, Frame,
-    FrameFlags, HandshakeAck, HandshakeHello, LaneKind, ManifestAck, MsgType, PROTOCOL_VERSION,
-    PipeKind, SecurityMode, SpeedTestResultMsg, SpeedTestStartMsg, TELEMETRY_INTERVAL_MS,
-    TelemetrySnapshot, TransferManifest, TransferState,
+    AttachPipeAck, AttachPipeMsg, ChunkAckMsg, ChunkRejectMsg, FileEntry, FileProgress,
+    FileResumeState, Frame, FrameFlags, HandshakeAck, HandshakeHello, LaneKind, ManifestAck,
+    MsgType, PipeKind, SecurityMode, SpeedTestResultMsg, SpeedTestStartMsg, TelemetrySnapshot,
+    TransferManifest, TransferState, CHUNK_SIZE_LARGE, DEFAULT_RING_BUFFER_BYTES, FRAME_HEADER_LEN,
+    PROTOCOL_VERSION, TELEMETRY_INTERVAL_MS,
 };
 
 use crate::compression::{codec_to_flag, compress_batch, decompress, select_codec};
-use crate::crypto::{EphemeralKeyPair, SessionCrypto, random_bytes};
+use crate::crypto::{random_bytes, EphemeralKeyPair, SessionCrypto};
 use crate::entropy::{classify_lane, sample_file_entropy};
 use crate::error::{RailPipeError, Result};
 use crate::scheduler::{ChunkKey, PlexoScheduler, WorkItem, WorkPayload};
 use crate::storage::meta::MetaSidecar;
 use crate::storage::ring_buffer::bounded_ring_buffer;
-use crate::storage::{RandomAccessFile, hash_file_blake3};
+use crate::storage::{hash_file_blake3, RandomAccessFile};
 use crate::superblock::{
-    PackInput, pack_superblocks, prepare_lane_a_payload, sanitize_rel_path, unpack_superblock,
+    pack_superblocks, prepare_lane_a_payload, sanitize_rel_path, unpack_superblock, PackInput,
 };
 use crate::transport::Transport;
 
@@ -286,7 +286,12 @@ impl RailPipeSender {
             session_id: None,
         };
         primary_pipe
-            .send_frame(&Frame::new(MsgType::Hello, 0, 0, serde_json::to_vec(&hello)?))
+            .send_frame(&Frame::new(
+                MsgType::Hello,
+                0,
+                0,
+                serde_json::to_vec(&hello)?,
+            ))
             .await?;
         let ack_frame = primary_pipe.recv_frame().await?;
         if ack_frame.msg_type != MsgType::HelloAck {
@@ -327,9 +332,9 @@ impl RailPipeSender {
                     (sz, h, ent)
                 }
             } else if spec.raw_fd.is_some() {
-                let raf = fd_handles
-                    .get(&file_id)
-                    .ok_or_else(|| RailPipeError::Protocol("missing adopted raw_fd handle".into()))?;
+                let raf = fd_handles.get(&file_id).ok_or_else(|| {
+                    RailPipeError::Protocol("missing adopted raw_fd handle".into())
+                })?;
                 let sz = raf.len()?;
                 let h = raf.compute_blake3(sz)?;
                 let ent = if sz >= railpipe_proto::LANE_A_MAX_FILE_BYTES {
@@ -354,7 +359,9 @@ impl RailPipeSender {
                 };
                 (sz, h, ent)
             } else {
-                return Err(RailPipeError::Protocol("InputFileSpec missing path and raw_fd".into()));
+                return Err(RailPipeError::Protocol(
+                    "InputFileSpec missing path and raw_fd".into(),
+                ));
             };
             let lane = classify_lane(size, entropy_bits);
             let chunk_size = CHUNK_SIZE_LARGE as u32;
@@ -531,16 +538,17 @@ impl RailPipeSender {
         // Pack & compress Lane A super-blocks in parallel across up to 4 CPU threads
         if !lane_a_inputs.is_empty() {
             let packed = pack_superblocks(lane_a_inputs, 0)?;
-            let raw_blocks: Vec<Vec<u8>> = packed.superblocks.iter().map(|(_, b)| b.clone()).collect();
+            let raw_blocks: Vec<Vec<u8>> =
+                packed.superblocks.iter().map(|(_, b)| b.clone()).collect();
             let sb_ids: Vec<u32> = packed.superblocks.iter().map(|(id, _)| *id).collect();
-            let effective_link_bps = config
-                .estimated_link_bps
-                .unwrap_or_else(|| estimate_link_bps_for_pipes(primary_pipe.as_ref(), &verified_extra));
+            let effective_link_bps = config.estimated_link_bps.unwrap_or_else(|| {
+                estimate_link_bps_for_pipes(primary_pipe.as_ref(), &verified_extra)
+            });
             let codec = select_codec(effective_link_bps);
             let compressed = compress_batch(&raw_blocks, codec)?;
 
             for ((sb_id, raw_block), (cmp_bytes, used_codec)) in
-                sb_ids.into_iter().zip(raw_blocks.into_iter()).zip(compressed.into_iter())
+                sb_ids.into_iter().zip(raw_blocks).zip(compressed)
             {
                 let saved = raw_block.len().saturating_sub(cmp_bytes.len()) as u64;
                 bytes_saved_compression += saved;
@@ -621,7 +629,8 @@ impl RailPipeSender {
                 let secs = (elapsed_ms as f64 / 1000.0).max(0.05);
                 let combined_wire_bps = s.wire_bytes_sent as f64 / secs;
                 let effective_bps = (s.effective_bytes_confirmed + bytes_saved_dedup) as f64 / secs;
-                let remaining = total_bytes.saturating_sub(s.effective_bytes_confirmed + bytes_saved_dedup);
+                let remaining =
+                    total_bytes.saturating_sub(s.effective_bytes_confirmed + bytes_saved_dedup);
                 let eta_ms = if effective_bps > 1.0 {
                     Some(((remaining as f64 / effective_bps) * 1000.0) as u64)
                 } else {
@@ -736,7 +745,12 @@ impl RailPipeSender {
         .await?;
 
         // Reuse a single pre-allocated Frame to avoid per-chunk heap cloning
-        let chunk_frame = Frame::new(MsgType::SpeedTestChunk, 0, 0, vec![0x5Au8; chunk_size as usize]);
+        let chunk_frame = Frame::new(
+            MsgType::SpeedTestChunk,
+            0,
+            0,
+            vec![0x5Au8; chunk_size as usize],
+        );
         let deadline = Instant::now() + Duration::from_millis(clamped_ms);
         let mut seq = 0u32;
         while Instant::now() < deadline {
@@ -758,7 +772,6 @@ impl RailPipeSender {
         let result: SpeedTestResultMsg = serde_json::from_slice(&reply.payload)?;
         Ok(result)
     }
-
 }
 
 /// Shared state on the receiver side so multiple simultaneous pipes commit safely out-of-order.
@@ -895,7 +908,10 @@ impl RailPipeReceiver {
         primary_pipe: Arc<dyn Transport>,
         dest_dir: PathBuf,
         config: SessionConfig,
-    ) -> Result<(Arc<ReceiverSessionState>, tokio::task::JoinHandle<Result<()>>)> {
+    ) -> Result<(
+        Arc<ReceiverSessionState>,
+        tokio::task::JoinHandle<Result<()>>,
+    )> {
         let hello_frame = primary_pipe.recv_frame().await?;
         Self::accept_primary_with_first_frame(primary_pipe, hello_frame, dest_dir, config).await
     }
@@ -905,7 +921,10 @@ impl RailPipeReceiver {
         hello_frame: Frame,
         dest_dir: PathBuf,
         config: SessionConfig,
-    ) -> Result<(Arc<ReceiverSessionState>, tokio::task::JoinHandle<Result<()>>)> {
+    ) -> Result<(
+        Arc<ReceiverSessionState>,
+        tokio::task::JoinHandle<Result<()>>,
+    )> {
         fs::create_dir_all(&dest_dir)?;
 
         // 1. Handshake
@@ -937,7 +956,12 @@ impl RailPipeReceiver {
             assigned_pipe_id: primary_pipe.pipe_id(),
         };
         primary_pipe
-            .send_frame(&Frame::new(MsgType::HelloAck, 0, 0, serde_json::to_vec(&ack)?))
+            .send_frame(&Frame::new(
+                MsgType::HelloAck,
+                0,
+                0,
+                serde_json::to_vec(&ack)?,
+            ))
             .await?;
 
         // 2. Receive manifest & compute zero-byte dedup + resume bitsets
@@ -1031,9 +1055,10 @@ impl RailPipeReceiver {
 
         let state_bg = state.clone();
         let ring_cap = config.ring_buffer_bytes;
-        let handle = tokio::spawn(async move {
-            Self::run_pipe_loop(primary_pipe, state_bg, ring_cap).await
-        });
+        let handle =
+            tokio::spawn(
+                async move { Self::run_pipe_loop(primary_pipe, state_bg, ring_cap).await },
+            );
 
         Ok((state, handle))
     }
@@ -1079,7 +1104,9 @@ impl RailPipeReceiver {
         ))
         .await?;
         if !valid {
-            return Err(RailPipeError::AuthFailed("invalid ATTACH_PIPE HMAC proof".into()));
+            return Err(RailPipeError::AuthFailed(
+                "invalid ATTACH_PIPE HMAC proof".into(),
+            ));
         }
         Self::run_pipe_loop(pipe, state, ring_buffer_bytes).await
     }
@@ -1244,10 +1271,11 @@ impl RailPipeReceiver {
                 let data_len = task.payload.len();
                 let raf = slot.raf.clone();
                 let data = task.payload;
-                let write_res = tokio::task::spawn_blocking(move || raf.write_all_at(offset, &data))
-                    .await
-                    .map_err(|e| std::io::Error::other(e.to_string()))
-                    .and_then(|r| r);
+                let write_res =
+                    tokio::task::spawn_blocking(move || raf.write_all_at(offset, &data))
+                        .await
+                        .map_err(|e| std::io::Error::other(e.to_string()))
+                        .and_then(|r| r);
 
                 match write_res {
                     Ok(()) => {
@@ -1427,19 +1455,36 @@ mod tests {
         for i in 0..20 {
             let p = src_dir.path().join(format!("code/file_{i}.rs"));
             fs::create_dir_all(p.parent().unwrap()).unwrap();
-            fs::write(&p, format!("pub fn f_{i}() {{ /* {} */ }}\n", "railpipe ".repeat(120))).unwrap();
+            fs::write(
+                &p,
+                format!("pub fn f_{i}() {{ /* {} */ }}\n", "railpipe ".repeat(120)),
+            )
+            .unwrap();
         }
 
-        let listener = TcpListenerHost::bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let listener = TcpListenerHost::bind("127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
         let addr = listener.local_addr();
         let dst_path = dst_dir.path().to_path_buf();
 
         let server_task = tokio::spawn(async move {
-            let p1 = Arc::new(listener.accept(1, PipeKind::Wifi5, "rx-wifi").await.unwrap());
-            let (state, h1) = RailPipeReceiver::accept_primary(p1, dst_path, SessionConfig::default())
-                .await
-                .unwrap();
-            let p2 = Arc::new(listener.accept(2, PipeKind::UsbAdb, "rx-usb").await.unwrap());
+            let p1 = Arc::new(
+                listener
+                    .accept(1, PipeKind::Wifi5, "rx-wifi")
+                    .await
+                    .unwrap(),
+            );
+            let (state, h1) =
+                RailPipeReceiver::accept_primary(p1, dst_path, SessionConfig::default())
+                    .await
+                    .unwrap();
+            let p2 = Arc::new(
+                listener
+                    .accept(2, PipeKind::UsbAdb, "rx-usb")
+                    .await
+                    .unwrap(),
+            );
             let st2 = state.clone();
             let h2 = tokio::spawn(async move {
                 RailPipeReceiver::serve_attached_pipe(p2, st2, DEFAULT_RING_BUFFER_BYTES).await
@@ -1448,8 +1493,16 @@ mod tests {
             let _ = h2.await;
         });
 
-        let c1 = Arc::new(TcpTransport::connect(addr, 1, PipeKind::Wifi5, "tx-wifi").await.unwrap());
-        let c2 = Arc::new(TcpTransport::connect(addr, 2, PipeKind::UsbAdb, "tx-usb").await.unwrap());
+        let c1 = Arc::new(
+            TcpTransport::connect(addr, 1, PipeKind::Wifi5, "tx-wifi")
+                .await
+                .unwrap(),
+        );
+        let c2 = Arc::new(
+            TcpTransport::connect(addr, 2, PipeKind::UsbAdb, "tx-usb")
+                .await
+                .unwrap(),
+        );
         let files = collect_folder_files(src_dir.path()).unwrap();
         let outcome = RailPipeSender::send_files(
             c1,
@@ -1465,20 +1518,35 @@ mod tests {
 
         assert_eq!(outcome.total_files, 21);
         assert!(outcome.bytes_saved_compression > 0);
-        assert_eq!(fs::read(dst_dir.path().join("video.bin")).unwrap(), big_data);
+        assert_eq!(
+            fs::read(dst_dir.path().join("video.bin")).unwrap(),
+            big_data
+        );
 
         // Second run -> 100% zero-byte dedup!
-        let listener2 = TcpListenerHost::bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let listener2 = TcpListenerHost::bind("127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
         let addr2 = listener2.local_addr();
         let dst_path2 = dst_dir.path().to_path_buf();
         let server2 = tokio::spawn(async move {
-            let p1 = Arc::new(listener2.accept(1, PipeKind::Wifi5, "rx-dedup").await.unwrap());
-            let (_st, h) = RailPipeReceiver::accept_primary(p1, dst_path2, SessionConfig::default())
-                .await
-                .unwrap();
+            let p1 = Arc::new(
+                listener2
+                    .accept(1, PipeKind::Wifi5, "rx-dedup")
+                    .await
+                    .unwrap(),
+            );
+            let (_st, h) =
+                RailPipeReceiver::accept_primary(p1, dst_path2, SessionConfig::default())
+                    .await
+                    .unwrap();
             h.await.unwrap().unwrap();
         });
-        let c_dedup = Arc::new(TcpTransport::connect(addr2, 1, PipeKind::Wifi5, "tx-dedup").await.unwrap());
+        let c_dedup = Arc::new(
+            TcpTransport::connect(addr2, 1, PipeKind::Wifi5, "tx-dedup")
+                .await
+                .unwrap(),
+        );
         let files2 = collect_folder_files(src_dir.path()).unwrap();
         let out2 = RailPipeSender::send_files(
             c_dedup,
@@ -1500,22 +1568,48 @@ mod tests {
         struct DummyPipe(PipeKind);
         #[async_trait::async_trait]
         impl Transport for DummyPipe {
-            fn pipe_id(&self) -> u64 { 1 }
-            fn pipe_kind(&self) -> PipeKind { self.0 }
-            fn pipe_label(&self) -> &str { "dummy" }
-            async fn send_frame(&self, _frame: &Frame) -> Result<()> { Ok(()) }
-            async fn recv_frame(&self) -> Result<Frame> { Err(RailPipeError::Cancelled) }
-            fn pipe_metrics(&self) -> crate::transport::PipeMetrics { Default::default() }
-            async fn close(&self) -> Result<()> { Ok(()) }
+            fn pipe_id(&self) -> u64 {
+                1
+            }
+            fn pipe_kind(&self) -> PipeKind {
+                self.0
+            }
+            fn pipe_label(&self) -> &str {
+                "dummy"
+            }
+            async fn send_frame(&self, _frame: &Frame) -> Result<()> {
+                Ok(())
+            }
+            async fn recv_frame(&self) -> Result<Frame> {
+                Err(RailPipeError::Cancelled)
+            }
+            fn pipe_metrics(&self) -> crate::transport::PipeMetrics {
+                Default::default()
+            }
+            async fn close(&self) -> Result<()> {
+                Ok(())
+            }
         }
         let w24 = DummyPipe(PipeKind::Wifi24);
         let w24_bps = estimate_link_bps_for_pipes(&w24, &[]);
-        assert!(w24_bps < railpipe_proto::LZ4_FAST_LINK_BPS, "Wifi24 alone should pick Zstd");
-        assert!(matches!(select_codec(w24_bps), railpipe_proto::CompressionCodec::Zstd(_)));
+        assert!(
+            w24_bps < railpipe_proto::LZ4_FAST_LINK_BPS,
+            "Wifi24 alone should pick Zstd"
+        );
+        assert!(matches!(
+            select_codec(w24_bps),
+            railpipe_proto::CompressionCodec::Zstd(_)
+        ));
 
         let usb = DummyPipe(PipeKind::UsbAdb);
         let bonded_bps = estimate_link_bps_for_pipes(&w24, &[Arc::new(usb)]);
-        assert!(bonded_bps >= railpipe_proto::LZ4_FAST_LINK_BPS, "Wifi24+UsbAdb should pick LZ4");
-        assert_eq!(select_codec(bonded_bps), railpipe_proto::CompressionCodec::Lz4);
+        assert!(
+            bonded_bps >= railpipe_proto::LZ4_FAST_LINK_BPS,
+            "Wifi24+UsbAdb should pick LZ4"
+        );
+        assert_eq!(
+            select_codec(bonded_bps),
+            railpipe_proto::CompressionCodec::Lz4
+        );
     }
 }

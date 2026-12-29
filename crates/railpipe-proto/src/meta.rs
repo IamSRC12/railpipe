@@ -237,6 +237,9 @@ mod tests {
         assert_eq!(decoded, meta);
 
         encoded[5] ^= 0xFF;
-        assert!(matches!(PartMeta::decode(&encoded), Err(MetaError::CorruptedTag)));
+        assert!(matches!(
+            PartMeta::decode(&encoded),
+            Err(MetaError::CorruptedTag)
+        ));
     }
 }

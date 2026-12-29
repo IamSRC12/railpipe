@@ -5,7 +5,7 @@ use socket2::{Domain, Protocol, Socket, Type};
 use tokio::net::UdpSocket;
 
 use railpipe_proto::{
-    DEFAULT_DISCOVERY_PORT, DiscoveryBeacon, PROTOCOL_VERSION, PipeKind, SecurityMode,
+    DiscoveryBeacon, PipeKind, SecurityMode, DEFAULT_DISCOVERY_PORT, PROTOCOL_VERSION,
 };
 
 use crate::error::Result;
@@ -82,9 +82,11 @@ impl DiscoveryService {
                 Ok(Ok((n, src))) => {
                     if let Ok(beacon) = serde_json::from_slice::<DiscoveryBeacon>(&buf[..n]) {
                         if beacon.protocol_version == PROTOCOL_VERSION {
-                            if let Some(existing) = peers.iter_mut().find(|p: &&mut DiscoveredPeer| {
-                                p.addr == src.ip() && p.beacon.tcp_port == beacon.tcp_port
-                            }) {
+                            if let Some(existing) =
+                                peers.iter_mut().find(|p: &&mut DiscoveredPeer| {
+                                    p.addr == src.ip() && p.beacon.tcp_port == beacon.tcp_port
+                                })
+                            {
                                 existing.beacon = beacon;
                             } else {
                                 peers.push(DiscoveredPeer {

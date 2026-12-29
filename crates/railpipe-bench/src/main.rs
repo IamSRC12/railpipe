@@ -10,18 +10,21 @@ use serde::Serialize;
 
 use railpipe_core::compression::{codec_to_flag, compress_batch, decompress, select_codec};
 use railpipe_core::fastcdc::{apply_delta_patch, build_basis_entries, compute_delta_patch};
-use railpipe_core::proto::{DEFAULT_RING_BUFFER_BYTES, Frame, PipeKind, SecurityMode};
+use railpipe_core::proto::{Frame, PipeKind, SecurityMode, DEFAULT_RING_BUFFER_BYTES};
 use railpipe_core::session::{
-    InputFileSpec, RailPipeReceiver, RailPipeSender, SessionConfig, SessionController,
-    collect_folder_files,
+    collect_folder_files, InputFileSpec, RailPipeReceiver, RailPipeSender, SessionConfig,
+    SessionController,
 };
-use railpipe_core::superblock::{PackInput, pack_superblocks, unpack_superblock};
+use railpipe_core::superblock::{pack_superblocks, unpack_superblock, PackInput};
 use railpipe_core::transport::tcp::{TcpListenerHost, TcpTransport};
 use railpipe_core::transport::{PipeMetrics, Transport};
 use railpipe_core::Result;
 
 #[derive(Parser)]
-#[command(name = "railpipe-bench", about = "RailPipe CLI benchmark & fault-injection harness")]
+#[command(
+    name = "railpipe-bench",
+    about = "RailPipe CLI benchmark & fault-injection harness"
+)]
 struct Cli {
     #[command(subcommand)]
     cmd: Command,
@@ -103,7 +106,9 @@ impl Transport for ShapedTcpTransport {
     }
     async fn send_frame(&self, frame: &Frame) -> Result<()> {
         if self.severed.load(Ordering::SeqCst) {
-            return Err(railpipe_core::RailPipeError::PipeClosed("fault-injected sever".into()));
+            return Err(railpipe_core::RailPipeError::PipeClosed(
+                "fault-injected sever".into(),
+            ));
         }
         if !self.rtt_delay.is_zero() {
             tokio::time::sleep(self.rtt_delay).await;
@@ -118,7 +123,9 @@ impl Transport for ShapedTcpTransport {
     }
     async fn recv_frame(&self) -> Result<Frame> {
         if self.severed.load(Ordering::SeqCst) {
-            return Err(railpipe_core::RailPipeError::PipeClosed("fault-injected sever".into()));
+            return Err(railpipe_core::RailPipeError::PipeClosed(
+                "fault-injected sever".into(),
+            ));
         }
         self.inner.recv_frame().await
     }
@@ -210,7 +217,9 @@ async fn run_large_stream(size_mb: usize) -> LargeStreamResult {
     let src_file = src_dir.path().join("synthetic_video.mp4");
     let expected_hash = generate_incompressible_file(&src_file, size_mb * 1024 * 1024);
 
-    let listener = TcpListenerHost::bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
+    let listener = TcpListenerHost::bind("127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
     let addr = listener.local_addr();
     let dst_path = dst_dir.path().to_path_buf();
 
@@ -221,9 +230,21 @@ async fn run_large_stream(size_mb: usize) -> LargeStreamResult {
     };
 
     let server = tokio::spawn(async move {
-        let p1 = Arc::new(listener.accept(1, PipeKind::Wifi24, "rx-wifi24").await.unwrap());
-        let (state, h1) = RailPipeReceiver::accept_primary(p1, dst_path, cfg_rx).await.unwrap();
-        let p2 = Arc::new(listener.accept(2, PipeKind::UsbAdb, "rx-usb2").await.unwrap());
+        let p1 = Arc::new(
+            listener
+                .accept(1, PipeKind::Wifi24, "rx-wifi24")
+                .await
+                .unwrap(),
+        );
+        let (state, h1) = RailPipeReceiver::accept_primary(p1, dst_path, cfg_rx)
+            .await
+            .unwrap();
+        let p2 = Arc::new(
+            listener
+                .accept(2, PipeKind::UsbAdb, "rx-usb2")
+                .await
+                .unwrap(),
+        );
         let st2 = state.clone();
         let h2 = tokio::spawn(async move {
             RailPipeReceiver::serve_attached_pipe(p2, st2, DEFAULT_RING_BUFFER_BYTES).await
@@ -233,8 +254,16 @@ async fn run_large_stream(size_mb: usize) -> LargeStreamResult {
     });
 
     // Real TCP sockets shaped to realistic 2.4 GHz Wi-Fi 6 (~22 MB/s cap) + USB 2.0 ADB (~36 MB/s cap)
-    let raw1 = Arc::new(TcpTransport::connect(addr, 1, PipeKind::Wifi24, "wifi-2.4ghz").await.unwrap());
-    let raw2 = Arc::new(TcpTransport::connect(addr, 2, PipeKind::UsbAdb, "usb-2.0-adb").await.unwrap());
+    let raw1 = Arc::new(
+        TcpTransport::connect(addr, 1, PipeKind::Wifi24, "wifi-2.4ghz")
+            .await
+            .unwrap(),
+    );
+    let raw2 = Arc::new(
+        TcpTransport::connect(addr, 2, PipeKind::UsbAdb, "usb-2.0-adb")
+            .await
+            .unwrap(),
+    );
     let p1: Arc<dyn Transport> = ShapedTcpTransport::new(raw1, 22.0, 2);
     let p2: Arc<dyn Transport> = ShapedTcpTransport::new(raw2, 36.0, 1);
 
@@ -284,7 +313,9 @@ async fn run_small_files(count: usize) -> SmallFilesResult {
 
     let mut expected_hashes = Vec::with_capacity(count);
     for i in 0..count {
-        let dir = src_dir.path().join(format!("pkg_{:02}/sub_{:02}", i % 20, (i / 20) % 10));
+        let dir = src_dir
+            .path()
+            .join(format!("pkg_{:02}/sub_{:02}", i % 20, (i / 20) % 10));
         fs::create_dir_all(&dir).unwrap();
         let file = dir.join(format!("module_{i:04}.rs"));
         let content = format!(
@@ -293,13 +324,19 @@ async fn run_small_files(count: usize) -> SmallFilesResult {
             "pub const PAD: &str = \"railpipe-multi-path-fast-local-transfer\";\n".repeat(12)
         );
         expected_hashes.push((
-            format!("pkg_{:02}/sub_{:02}/module_{i:04}.rs", i % 20, (i / 20) % 10),
+            format!(
+                "pkg_{:02}/sub_{:02}/module_{i:04}.rs",
+                i % 20,
+                (i / 20) % 10
+            ),
             *blake3::hash(content.as_bytes()).as_bytes(),
         ));
         fs::write(&file, content).unwrap();
     }
 
-    let listener = TcpListenerHost::bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
+    let listener = TcpListenerHost::bind("127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
     let addr = listener.local_addr();
     let dst_path = dst_dir.path().to_path_buf();
     let server = tokio::spawn(async move {
@@ -317,8 +354,11 @@ async fn run_small_files(count: usize) -> SmallFilesResult {
         h.await.unwrap().unwrap();
     });
 
-    let c1: Arc<dyn Transport> =
-        Arc::new(TcpTransport::connect(addr, 1, PipeKind::Wifi5, "tx-sf").await.unwrap());
+    let c1: Arc<dyn Transport> = Arc::new(
+        TcpTransport::connect(addr, 1, PipeKind::Wifi5, "tx-sf")
+            .await
+            .unwrap(),
+    );
     let files = collect_folder_files(src_dir.path()).unwrap();
     let outcome = RailPipeSender::send_files(
         c1,
@@ -379,24 +419,38 @@ async fn run_small_files(count: usize) -> SmallFilesResult {
         is_delta_patch: false,
     }];
     let packed = pack_superblocks(sb_sample, 0).unwrap();
-    let cmp = compress_batch(&[packed.superblocks[0].1.clone()], select_codec(12.0 * 1024.0 * 1024.0)).unwrap();
+    let cmp = compress_batch(
+        &[packed.superblocks[0].1.clone()],
+        select_codec(12.0 * 1024.0 * 1024.0),
+    )
+    .unwrap();
     let dec = decompress(&cmp[0].0, codec_to_flag(cmp[0].1)).unwrap();
     let unpack_tmp = tempfile::tempdir().unwrap();
     let _ = unpack_superblock(&dec, unpack_tmp.path()).unwrap();
 
     // Second pass -> verify zero-byte dedup on all 5,000 files
-    let listener2 = TcpListenerHost::bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
+    let listener2 = TcpListenerHost::bind("127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
     let addr2 = listener2.local_addr();
     let dst_path2 = dst_dir.path().to_path_buf();
     let server2 = tokio::spawn(async move {
-        let p1 = Arc::new(listener2.accept(1, PipeKind::Wifi5, "rx-dedup").await.unwrap());
+        let p1 = Arc::new(
+            listener2
+                .accept(1, PipeKind::Wifi5, "rx-dedup")
+                .await
+                .unwrap(),
+        );
         let (_st, h) = RailPipeReceiver::accept_primary(p1, dst_path2, SessionConfig::default())
             .await
             .unwrap();
         h.await.unwrap().unwrap();
     });
-    let c2: Arc<dyn Transport> =
-        Arc::new(TcpTransport::connect(addr2, 1, PipeKind::Wifi5, "tx-dedup").await.unwrap());
+    let c2: Arc<dyn Transport> = Arc::new(
+        TcpTransport::connect(addr2, 1, PipeKind::Wifi5, "tx-dedup")
+            .await
+            .unwrap(),
+    );
     let files2 = collect_folder_files(src_dir.path()).unwrap();
     let dedup_out = RailPipeSender::send_files(
         c2,
@@ -420,7 +474,9 @@ async fn run_small_files(count: usize) -> SmallFilesResult {
         file_count: count,
         raw_bytes: outcome.total_bytes,
         wire_bytes: outcome.wire_bytes_sent,
-        superblocks: ((outcome.total_bytes.saturating_sub(outcome.bytes_saved_compression)) as usize)
+        superblocks: ((outcome
+            .total_bytes
+            .saturating_sub(outcome.bytes_saved_compression)) as usize)
             .div_ceil(4 * 1024 * 1024)
             .max(1),
         compression_ratio: ratio,
@@ -443,11 +499,18 @@ async fn run_failover(size_mb: usize) -> FailoverResult {
     let src_file = src_dir.path().join("failover.bin");
     let expected_hash = generate_incompressible_file(&src_file, size_mb * 1024 * 1024);
 
-    let listener = TcpListenerHost::bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
+    let listener = TcpListenerHost::bind("127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
     let addr = listener.local_addr();
     let dst_path = dst_dir.path().to_path_buf();
     let server = tokio::spawn(async move {
-        let p1 = Arc::new(listener.accept(1, PipeKind::Wifi5, "rx-survive").await.unwrap());
+        let p1 = Arc::new(
+            listener
+                .accept(1, PipeKind::Wifi5, "rx-survive")
+                .await
+                .unwrap(),
+        );
         let (state, h1) = RailPipeReceiver::accept_primary(
             p1,
             dst_path,
@@ -458,7 +521,12 @@ async fn run_failover(size_mb: usize) -> FailoverResult {
         )
         .await
         .unwrap();
-        let p2 = Arc::new(listener.accept(2, PipeKind::UsbAdb, "rx-doomed").await.unwrap());
+        let p2 = Arc::new(
+            listener
+                .accept(2, PipeKind::UsbAdb, "rx-doomed")
+                .await
+                .unwrap(),
+        );
         let st2 = state.clone();
         let _h2 = tokio::spawn(async move {
             let _ = RailPipeReceiver::serve_attached_pipe(p2, st2, DEFAULT_RING_BUFFER_BYTES).await;
@@ -466,8 +534,16 @@ async fn run_failover(size_mb: usize) -> FailoverResult {
         h1.await.unwrap().unwrap();
     });
 
-    let raw1 = Arc::new(TcpTransport::connect(addr, 1, PipeKind::Wifi5, "surviving-pipe").await.unwrap());
-    let raw2 = Arc::new(TcpTransport::connect(addr, 2, PipeKind::UsbAdb, "severed-pipe").await.unwrap());
+    let raw1 = Arc::new(
+        TcpTransport::connect(addr, 1, PipeKind::Wifi5, "surviving-pipe")
+            .await
+            .unwrap(),
+    );
+    let raw2 = Arc::new(
+        TcpTransport::connect(addr, 2, PipeKind::UsbAdb, "severed-pipe")
+            .await
+            .unwrap(),
+    );
     let p1: Arc<dyn Transport> = ShapedTcpTransport::new(raw1, 30.0, 2);
     let p2_shaped = ShapedTcpTransport::new(raw2, 30.0, 2);
     let p2_killer = p2_shaped.clone();
@@ -503,7 +579,8 @@ async fn run_failover(size_mb: usize) -> FailoverResult {
         effective_mbs: outcome.effective_bps / (1024.0 * 1024.0),
         blake3_verified: actual_hash == expected_hash,
         // No completed chunks restarted: total wire overhead stays close to raw size
-        zero_restarted_completed_chunks: outcome.wire_bytes_sent < (outcome.total_bytes as f64 * 1.25) as u64,
+        zero_restarted_completed_chunks: outcome.wire_bytes_sent
+            < (outcome.total_bytes as f64 * 1.25) as u64,
     }
 }
 
@@ -513,11 +590,18 @@ async fn run_hotplug(size_mb: usize) -> HotplugResult {
     let src_file = src_dir.path().join("hotplug.bin");
     let expected_hash = generate_incompressible_file(&src_file, size_mb * 1024 * 1024);
 
-    let listener = TcpListenerHost::bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
+    let listener = TcpListenerHost::bind("127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
     let addr = listener.local_addr();
     let dst_path = dst_dir.path().to_path_buf();
     let server = tokio::spawn(async move {
-        let p1 = Arc::new(listener.accept(1, PipeKind::Wifi24, "rx-initial").await.unwrap());
+        let p1 = Arc::new(
+            listener
+                .accept(1, PipeKind::Wifi24, "rx-initial")
+                .await
+                .unwrap(),
+        );
         let (state, h1) = RailPipeReceiver::accept_primary(
             p1,
             dst_path,
@@ -528,7 +612,12 @@ async fn run_hotplug(size_mb: usize) -> HotplugResult {
         )
         .await
         .unwrap();
-        let p2 = Arc::new(listener.accept(2, PipeKind::UsbAdb, "rx-hotplug").await.unwrap());
+        let p2 = Arc::new(
+            listener
+                .accept(2, PipeKind::UsbAdb, "rx-hotplug")
+                .await
+                .unwrap(),
+        );
         let st2 = state.clone();
         let h2 = tokio::spawn(async move {
             let _ = RailPipeReceiver::serve_attached_pipe(p2, st2, DEFAULT_RING_BUFFER_BYTES).await;
@@ -537,14 +626,22 @@ async fn run_hotplug(size_mb: usize) -> HotplugResult {
         let _ = h2.await;
     });
 
-    let raw1 = Arc::new(TcpTransport::connect(addr, 1, PipeKind::Wifi24, "wifi-initial").await.unwrap());
+    let raw1 = Arc::new(
+        TcpTransport::connect(addr, 1, PipeKind::Wifi24, "wifi-initial")
+            .await
+            .unwrap(),
+    );
     let p1: Arc<dyn Transport> = ShapedTcpTransport::new(raw1, 16.0, 3);
     let ctrl = SessionController::new();
     let ctrl_hp = ctrl.clone();
 
     let hp_task = tokio::spawn(async move {
         tokio::time::sleep(Duration::from_millis(250)).await;
-        let raw2 = Arc::new(TcpTransport::connect(addr, 2, PipeKind::UsbAdb, "usb-hotplug").await.unwrap());
+        let raw2 = Arc::new(
+            TcpTransport::connect(addr, 2, PipeKind::UsbAdb, "usb-hotplug")
+                .await
+                .unwrap(),
+        );
         let p2: Arc<dyn Transport> = ShapedTcpTransport::new(raw2, 36.0, 1);
         ctrl_hp.attach_sender_pipe(p2).await.unwrap_or(0)
     });
@@ -585,7 +682,10 @@ async fn main() {
         Command::LargeStream { size_mb } => {
             let r = run_large_stream(size_mb).await;
             println!("{}", serde_json::to_string_pretty(&r).unwrap());
-            assert!(r.blake3_verified, "large-stream BLAKE3 verification failed!");
+            assert!(
+                r.blake3_verified,
+                "large-stream BLAKE3 verification failed!"
+            );
         }
         Command::SmallFiles { count } => {
             let r = run_small_files(count).await;
@@ -627,7 +727,9 @@ async fn main() {
             drop(block);
             let expected_hash = *hasher.finalize().as_bytes();
 
-            let listener = TcpListenerHost::bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
+            let listener = TcpListenerHost::bind("127.0.0.1:0".parse().unwrap())
+                .await
+                .unwrap();
             let addr = listener.local_addr();
             let dst_path = dst_dir.path().to_path_buf();
             let server = tokio::spawn(async move {
@@ -644,8 +746,11 @@ async fn main() {
                 .unwrap();
                 h.await.unwrap().unwrap();
             });
-            let c1: Arc<dyn Transport> =
-                Arc::new(TcpTransport::connect(addr, 1, PipeKind::Wifi5, "tx-mem").await.unwrap());
+            let c1: Arc<dyn Transport> = Arc::new(
+                TcpTransport::connect(addr, 1, PipeKind::Wifi5, "tx-mem")
+                    .await
+                    .unwrap(),
+            );
             let spec = InputFileSpec::from_path(&src_file, "large_1gb.bin").unwrap();
             let outcome = RailPipeSender::send_files(
                 c1,
@@ -663,7 +768,8 @@ async fn main() {
             .unwrap();
             server.await.unwrap();
             let (_sz, actual_hash) =
-                railpipe_core::storage::hash_file_blake3(&dst_dir.path().join("large_1gb.bin")).unwrap();
+                railpipe_core::storage::hash_file_blake3(&dst_dir.path().join("large_1gb.bin"))
+                    .unwrap();
             assert_eq!(actual_hash, expected_hash, "mem-check BLAKE3 mismatch!");
             println!(
                 "MEM-CHECK OK: {} MiB transferred in {} ms ({:.1} MB/s) | BLAKE3=true",
@@ -683,7 +789,10 @@ async fn main() {
             let hotplug = run_hotplug(large_mb.min(48)).await;
 
             assert!(large_stream.blake3_verified, "large-stream failed BLAKE3!");
-            assert!(small_files.fidelity_100pct, "small-files failed 100% fidelity!");
+            assert!(
+                small_files.fidelity_100pct,
+                "small-files failed 100% fidelity!"
+            );
             assert!(failover.blake3_verified, "failover failed BLAKE3!");
             assert!(hotplug.blake3_verified, "hotplug failed BLAKE3!");
 
@@ -700,7 +809,10 @@ async fn main() {
                 let sf = report.small_files.as_ref().unwrap();
                 let fo = report.failover.as_ref().unwrap();
                 let hp = report.hotplug.as_ref().unwrap();
-                println!("=== RailPipe Phase 1 Benchmark Gate ({:.1}s) ===", started.elapsed().as_secs_f64());
+                println!(
+                    "=== RailPipe Phase 1 Benchmark Gate ({:.1}s) ===",
+                    started.elapsed().as_secs_f64()
+                );
                 println!(
                     "[1] Large Stream ({} MiB dual real TCP): wire={:.2} MB/s | eff={:.2} MB/s | {} ms | tail_wins={} | dup_discard={} | BLAKE3={}",
                     ls.size_mb, ls.combined_wire_mbs, ls.effective_mbs, ls.elapsed_ms, ls.tail_race_wins, ls.duplicates_discarded, ls.blake3_verified

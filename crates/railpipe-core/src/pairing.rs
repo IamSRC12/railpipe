@@ -3,6 +3,7 @@ use railpipe_proto::{PairingInfo, SecurityMode};
 use crate::crypto::random_bytes;
 
 /// Generate a fresh Direct AP or Shared LAN pairing payload with a 256-bit secret.
+#[allow(clippy::too_many_arguments)]
 pub fn generate_pairing_info(
     host_ip: String,
     port: u16,

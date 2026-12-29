@@ -7,8 +7,8 @@ use parking_lot::Mutex;
 use tokio::sync::{mpsc, Notify, Semaphore};
 
 use railpipe_proto::{
-    ChunkAckMsg, ChunkRejectMsg, DEFAULT_RING_BUFFER_BYTES, FRAME_HEADER_LEN, Frame, FrameFlags,
-    MsgType, PipeKind, PipeTelemetry, WATCHDOG_TIMEOUT_MS,
+    ChunkAckMsg, ChunkRejectMsg, Frame, FrameFlags, MsgType, PipeKind, PipeTelemetry,
+    DEFAULT_RING_BUFFER_BYTES, FRAME_HEADER_LEN, WATCHDOG_TIMEOUT_MS,
 };
 
 use crate::crypto::SessionCrypto;
@@ -142,6 +142,7 @@ pub struct PlexoScheduler {
     inflight_budget: Arc<Semaphore>,
     next_pipe_seq: AtomicU64,
     /// Optional hook invoked whenever a chunk is confirmed: `(key, raw_bytes, wire_bytes)`.
+    #[allow(clippy::type_complexity)]
     on_chunk_confirmed: Option<Arc<dyn Fn(ChunkKey, u64, u64) + Send + Sync>>,
 }
 
@@ -157,12 +158,15 @@ pub struct SchedulerStats {
 }
 
 impl PlexoScheduler {
+    #[allow(clippy::type_complexity)]
     pub fn new(
         items: Vec<WorkItem>,
         crypto: Arc<SessionCrypto>,
         watchdog_timeout_ms: Option<u64>,
         tail_race_enabled: bool,
-        on_chunk_confirmed: Option<Arc<dyn Fn(ChunkKey, u64, u64) + Send + Sync>>,
+        #[allow(clippy::type_complexity)] on_chunk_confirmed: Option<
+            Arc<dyn Fn(ChunkKey, u64, u64) + Send + Sync>,
+        >,
     ) -> Arc<Self> {
         let total_items = items.len();
         let mut items_by_key = HashMap::with_capacity(total_items);
@@ -192,7 +196,9 @@ impl PlexoScheduler {
             paused: Arc::new(AtomicBool::new(false)),
             cancelled: Arc::new(AtomicBool::new(false)),
             crypto,
-            watchdog_timeout: Duration::from_millis(watchdog_timeout_ms.unwrap_or(WATCHDOG_TIMEOUT_MS)),
+            watchdog_timeout: Duration::from_millis(
+                watchdog_timeout_ms.unwrap_or(WATCHDOG_TIMEOUT_MS),
+            ),
             tail_race_enabled,
             inflight_budget: Arc::new(Semaphore::new(DEFAULT_RING_BUFFER_BYTES)),
             next_pipe_seq: AtomicU64::new(100),
@@ -315,7 +321,7 @@ impl PlexoScheduler {
                 }
 
                 // Bounded sender memory budget: materialize one chunk at a time from disk/RawFd
-                let need_permits = item.payload.len().min(DEFAULT_RING_BUFFER_BYTES).max(1) as u32;
+                let need_permits = item.payload.len().clamp(1, DEFAULT_RING_BUFFER_BYTES) as u32;
                 let _budget_permit = match sched_w
                     .inflight_budget
                     .clone()
@@ -336,8 +342,9 @@ impl PlexoScheduler {
                 let mut frame = if sched_w.crypto.is_encrypting() {
                     flags = flags.with(FrameFlags::ENCRYPTED);
                     let mut header = [0u8; FRAME_HEADER_LEN];
-                    let temp = Frame::new(item.msg_type, item.key.file_id, item.key.chunk_idx, vec![])
-                        .with_flags(flags);
+                    let temp =
+                        Frame::new(item.msg_type, item.key.file_id, item.key.chunk_idx, vec![])
+                            .with_flags(flags);
                     temp.encode_header(&mut header);
                     // Put encrypted payload len into header before AAD binding
                     let enc_len = raw_chunk.len()
@@ -345,16 +352,23 @@ impl PlexoScheduler {
                         + railpipe_proto::AEAD_TAG_LEN;
                     header[14..18].copy_from_slice(&(enc_len as u32).to_le_bytes());
                     match sched_w.crypto.encrypt(pipe_id, &header, &raw_chunk) {
-                        Ok(ct) => Frame::new(item.msg_type, item.key.file_id, item.key.chunk_idx, ct)
-                            .with_flags(flags),
+                        Ok(ct) => {
+                            Frame::new(item.msg_type, item.key.file_id, item.key.chunk_idx, ct)
+                                .with_flags(flags)
+                        }
                         Err(e) => {
                             sched_w.set_error(e.to_string());
                             break;
                         }
                     }
                 } else {
-                    Frame::new(item.msg_type, item.key.file_id, item.key.chunk_idx, raw_chunk)
-                        .with_flags(flags)
+                    Frame::new(
+                        item.msg_type,
+                        item.key.file_id,
+                        item.key.chunk_idx,
+                        raw_chunk,
+                    )
+                    .with_flags(flags)
                 };
 
                 let wire_len = frame.wire_len();
@@ -373,7 +387,8 @@ impl PlexoScheduler {
                         p.bytes_sent += wire_len as u64;
                     }
                     if let Some(attempts) = st.inflight.get_mut(&item.key) {
-                        if let Some(att) = attempts.iter_mut().rev().find(|a| a.pipe_id == pipe_id) {
+                        if let Some(att) = attempts.iter_mut().rev().find(|a| a.pipe_id == pipe_id)
+                        {
                             att.sent_at = sent_at;
                             att.wire_bytes = wire_len;
                         }
@@ -508,9 +523,9 @@ impl PlexoScheduler {
 
     fn acquire_next_job(&self, pipe_id: u64) -> Option<(WorkItem, bool)> {
         let mut st = self.state.lock();
-        let (window, inflight_count, active) = match st.pipes.get(&pipe_id) {
-            Some(p) => (p.window, p.inflight_count, p.active),
-            None => return None,
+        let (window, inflight_count, active) = {
+            let p = st.pipes.get(&pipe_id)?;
+            (p.window, p.inflight_count, p.active)
         };
         if !active || inflight_count >= window {
             return None;
@@ -522,12 +537,15 @@ impl PlexoScheduler {
                 continue;
             }
             let wire_est = item.payload.len() + railpipe_proto::FRAME_OVERHEAD;
-            st.inflight.entry(item.key).or_default().push(InFlightAttempt {
-                pipe_id,
-                sent_at: Instant::now(),
-                is_tail_race: false,
-                wire_bytes: wire_est,
-            });
+            st.inflight
+                .entry(item.key)
+                .or_default()
+                .push(InFlightAttempt {
+                    pipe_id,
+                    sent_at: Instant::now(),
+                    is_tail_race: false,
+                    wire_bytes: wire_est,
+                });
             if let Some(p) = st.pipes.get_mut(&pipe_id) {
                 p.inflight_count += 1;
             }

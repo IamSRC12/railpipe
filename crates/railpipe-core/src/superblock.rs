@@ -169,7 +169,9 @@ pub fn unpack_superblock(block: &[u8], dest_dir: &Path) -> Result<Vec<(u32, Stri
     }
     let header_len = u32::from_le_bytes(block[4..8].try_into().unwrap()) as usize;
     if 8 + header_len > block.len() {
-        return Err(RailPipeError::Protocol("truncated superblock header".into()));
+        return Err(RailPipeError::Protocol(
+            "truncated superblock header".into(),
+        ));
     }
     let header: SuperBlockHeader = serde_json::from_slice(&block[8..8 + header_len])?;
     let body = &block[8 + header_len..];

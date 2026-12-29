@@ -20,7 +20,9 @@ pub struct BoundedRingConsumer<T> {
     rx: mpsc::UnboundedReceiver<RingItem<T>>,
 }
 
-pub fn bounded_ring_buffer<T>(capacity_bytes: usize) -> (BoundedRingProducer<T>, BoundedRingConsumer<T>) {
+pub fn bounded_ring_buffer<T>(
+    capacity_bytes: usize,
+) -> (BoundedRingProducer<T>, BoundedRingConsumer<T>) {
     let cap = capacity_bytes.max(1024 * 1024);
     let (tx, rx) = mpsc::unbounded_channel();
     let budget = Arc::new(Semaphore::new(cap));

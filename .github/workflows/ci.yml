@@ -16,7 +16,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting (rustfmt)
+        run: cargo fmt --all -- --check
+
+      - name: Lint with Clippy (-D warnings)
+        run: cargo clippy -p railpipe-proto -p railpipe-core --all-targets -- -D warnings
 
       - name: Run railpipe-proto & railpipe-core tests
         run: cargo test -p railpipe-proto -p railpipe-core

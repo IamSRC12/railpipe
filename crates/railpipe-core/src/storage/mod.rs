@@ -61,7 +61,12 @@ impl RandomAccessFile {
     /// Caller must ensure `raw_fd` is a valid, open, uniquely-owned file descriptor
     /// (e.g., obtained from Android `ParcelFileDescriptor.detachFd()`).
     #[cfg(unix)]
-    pub unsafe fn from_detached_raw_fd(raw_fd: RawFd, preallocate_size: Option<u64>) -> Result<Self> {
+    /// # Safety
+    /// Caller must transfer sole ownership of an open, valid raw file descriptor `_raw_fd`.
+    pub unsafe fn from_detached_raw_fd(
+        raw_fd: RawFd,
+        preallocate_size: Option<u64>,
+    ) -> Result<Self> {
         let file = unsafe { File::from_raw_fd(raw_fd) };
         if let Some(size) = preallocate_size {
             if size > 0 {
@@ -76,7 +81,12 @@ impl RandomAccessFile {
 
     /// Windows fallback signature so cross-platform callers fail cleanly at runtime if invoked.
     #[cfg(not(unix))]
-    pub unsafe fn from_detached_raw_fd(_raw_fd: i32, _preallocate_size: Option<u64>) -> Result<Self> {
+    /// # Safety
+    /// Caller must transfer sole ownership of an open, valid raw file descriptor `_raw_fd`.
+    pub unsafe fn from_detached_raw_fd(
+        _raw_fd: i32,
+        _preallocate_size: Option<u64>,
+    ) -> Result<Self> {
         Err(crate::error::RailPipeError::Protocol(
             "RawFd is only supported on Unix/Android targets".into(),
         ))

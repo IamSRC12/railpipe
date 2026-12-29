@@ -18,7 +18,7 @@ pub use session::{
 };
 pub use transport::{
     adb::{AdbDevice, AdbForward, AdbWatcher},
-    discovery::{DiscoveryService, DiscoveredPeer},
+    discovery::{DiscoveredPeer, DiscoveryService},
     tcp::{TcpListenerHost, TcpTransport},
     PipeMetrics, Transport,
 };

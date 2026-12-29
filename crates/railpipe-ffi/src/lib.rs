@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 use parking_lot::Mutex;
 use railpipe_core::pairing::generate_pairing_info;
 use railpipe_core::proto::{
-    DEFAULT_RING_BUFFER_BYTES, DEFAULT_TCP_PORT, Frame, LaneKind, MsgType, PairingInfo, PipeKind,
-    SecurityMode, TELEMETRY_INTERVAL_MS, TelemetrySnapshot, TransferState,
+    Frame, LaneKind, MsgType, PairingInfo, PipeKind, SecurityMode, TelemetrySnapshot,
+    TransferState, DEFAULT_RING_BUFFER_BYTES, DEFAULT_TCP_PORT, TELEMETRY_INTERVAL_MS,
 };
 use railpipe_core::session::{
     InputFileSpec, RailPipeReceiver, RailPipeSender, ReceiverSessionState, SessionConfig,
@@ -435,9 +435,8 @@ impl RailPipeEngine {
             .map_err(|e: std::net::AddrParseError| FfiError::General { msg: e.to_string() })?;
         let qr_secret = match qr_secret_hex {
             Some(ref h) if !h.is_empty() => {
-                let bytes = hex::decode(h).map_err(|e| FfiError::InvalidPairing {
-                    msg: e.to_string(),
-                })?;
+                let bytes =
+                    hex::decode(h).map_err(|e| FfiError::InvalidPairing { msg: e.to_string() })?;
                 if bytes.len() != 32 {
                     return Err(FfiError::InvalidPairing {
                         msg: "qr_secret_hex must be 32 bytes".into(),
@@ -496,7 +495,8 @@ impl RailPipeEngine {
             let mut extras: Vec<Arc<dyn Transport>> = Vec::new();
             if let Some(adb_port) = secondary_adb_port {
                 let adb_addr: SocketAddr = SocketAddr::from(([127, 0, 0, 1], adb_port));
-                if let Ok(t) = TcpTransport::connect(adb_addr, 2, PipeKind::UsbAdb, "usb-adb").await {
+                if let Ok(t) = TcpTransport::connect(adb_addr, 2, PipeKind::UsbAdb, "usb-adb").await
+                {
                     extras.push(Arc::new(t));
                 }
             }
@@ -535,7 +535,8 @@ impl RailPipeEngine {
         let kind = parse_pipe_kind(&pipe_kind);
         let ctrl = self.controller.clone();
         let pid = self.runtime.block_on(async move {
-            let t: Arc<dyn Transport> = Arc::new(TcpTransport::connect(addr, 99, kind, label).await?);
+            let t: Arc<dyn Transport> =
+                Arc::new(TcpTransport::connect(addr, 99, kind, label).await?);
             ctrl.attach_sender_pipe(t).await
         })?;
         Ok(pid)
@@ -593,13 +594,18 @@ impl RailPipeEngine {
             return Ok(FfiApkBundleInfo {
                 path,
                 is_split_bundle: false,
-                apk_entries: vec![p.file_name().unwrap_or_default().to_string_lossy().to_string()],
+                apk_entries: vec![p
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .to_string()],
                 total_uncompressed_bytes: sz,
             });
         }
         let file = File::open(&p).map_err(|e| FfiError::InvalidFile { msg: e.to_string() })?;
-        let mut archive = zip::ZipArchive::new(file)
-            .map_err(|e| FfiError::InvalidFile { msg: format!("invalid zip archive: {e}") })?;
+        let mut archive = zip::ZipArchive::new(file).map_err(|e| FfiError::InvalidFile {
+            msg: format!("invalid zip archive: {e}"),
+        })?;
         let mut entries = Vec::new();
         let mut total = 0u64;
         for i in 0..archive.len() {

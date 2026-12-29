@@ -1,8 +1,12 @@
 # RailPipe
 
+[![CI](https://github.com/IamSRC12/railpipe/actions/workflows/ci.yml/badge.svg)](https://github.com/IamSRC12/railpipe/actions/workflows/ci.yml)
+[![Latest Release](https://img.shields.io/github/v/release/IamSRC12/railpipe?style=flat-square)](https://github.com/IamSRC12/railpipe/releases/latest)
+[![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue?style=flat-square)](LICENSE-MIT)
+
 Open-source, zero-cloud, multi-path local file transfer protocol and cross-platform app (`Android ↔ Windows`, `Android ↔ Android`) that bonds **Direct Wi-Fi / LAN** and **USB (ADB multi-stream)** simultaneously.
 
-- **[Download Latest Release (`v0.2.0`)](https://github.com/IamSRC12/railpipe/releases/latest)** · [Protocol Spec](docs/PROTOCOL.md) · Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE)
+- **[Download Latest Release (`v0.2.0`)](https://github.com/IamSRC12/railpipe/releases/latest)** · [Protocol Spec](docs/PROTOCOL.md) · [Changelog](CHANGELOG.md) · Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE)
 
 ## Screenshots
 
@@ -21,21 +25,25 @@ Open-source, zero-cloud, multi-path local file transfer protocol and cross-platf
 
 Windows Firewall silently drops unsolicited inbound connections from unfamiliar networks. RailPipe avoids admin elevation and firewall prompts entirely by making **Android always host** the TCP listener and **Windows always connect outbound** across both links:
 
-```text
-+----------------------------------+             +----------------------------------+
-|        Windows Desktop           |             |          Android Device          |
-|  (Tauri v2 + Rust railpipe-core) |             |  (Kotlin Compose + railpipe-ffi) |
-|                                  |             |                                  |
-|  Shared Work Queue & Scheduler   |             |  TcpListenerHost :47200          |
-|  - Lazy bounded Lane B reader    |             |  UDP Beacon      :47201          |
-|  - Adaptive per-pipe window      |  Wi-Fi TCP  |  Direct AP Host (5 GHz -> 2.4)   |
-|  - Tail racing & 3s watchdog     +------------>|  - Outbound from Windows         |
-|  - Outbound TCP only (asInvoker) |             |  - Zero Windows Firewall popup   |
-|                                  |             |                                  |
-|  adb forward tcp:<loc> tcp:47200 |  USB (ADB)  |  Decoupled Storage Ring (24 MiB) |
-|  - Daemon socket hot-plug watch  +------------>|  - .part.meta resume bitset      |
-|  - ATTACH_PIPE HMAC mid-transfer |             |  - Streaming PackageInstaller    |
-+----------------------------------+             +----------------------------------+
+```mermaid
+flowchart LR
+  subgraph Win["Windows Desktop (Tauri v2 + railpipe-core)"]
+    Q["Shared Work Queue\n& Adaptive Scheduler"]
+    LA["Lane A (< 4 MiB / Low Entropy)\nSuperBlock + Zstd / LZ4"]
+    LB["Lane B (≥ 4 MiB High Entropy)\nLazy 1 MiB Reader (24 MiB Cap)"]
+    Q --> LA
+    Q --> LB
+  end
+
+  subgraph And["Android Device (Compose + railpipe-ffi)"]
+    HOST["TcpListenerHost :47200\nUDP Beacon :47201"]
+    RING["Decoupled Storage Ring\n(24 MiB Byte Budget)"]
+    META[".part.meta Resume Bitset\n(~1.25 KB / 10 GiB)"]
+    HOST --> RING --> META
+  end
+
+  LA -- "Direct Wi-Fi / LAN TCP\n(outbound only)" --> HOST
+  LB -- "USB ADB forward\nATTACH_PIPE HMAC" --> HOST
 ```
 
 **v0.2.0 Direction Support:** `Windows → Android` and `Android → Android` are fully implemented. `Android → Windows` receiving remains on the roadmap (Windows desktop stays outbound-only to avoid inbound firewall popups).
@@ -66,22 +74,25 @@ Raw wire throughput is bounded by physical link limits (radio contention, USB 2.
 
 *Values above are real-world expectations, not PHY-rate marketing numbers. Run `scripts/bench-real-device.ps1` with `iperf3` to measure your exact hardware ceiling.*
 
-## Verified Phase 1 Benchmark Results
+## Verified Benchmark Results (`railpipe-bench` v0.2.0)
 
-Run on real loopback kernel TCP sockets (`railpipe-bench`):
+Run locally on Windows (release build, real loopback kernel TCP sockets, shaped to 2.4 GHz Wi-Fi 6 + USB 2.0 ADB caps):
+
+```powershell
+cargo run --release -p railpipe-bench -- all --large-mb 96 --small-count 5000
+cargo run --release -p railpipe-bench -- mem-check --size-mb 1024
+```
+
+| Benchmark | Workload | Measured Result | Integrity |
+| :--- | :--- | :--- | :---: |
+| **`[1]` Large Stream** | 96 MiB dual real TCP (`wifi-2.4ghz` + `usb-2.0-adb`) | **`wire=35.30 MB/s` · `eff=34.93 MB/s`** (`2748 ms`, `usb` 57 MiB `win=16` + `wifi` 40 MiB `win=4`, `tail_wins=1`, `dup_discard=1`) | `BLAKE3=true` |
+| **`[2]` Small-File Storm** | 5,000 tiny code files | `raw=4,747,964 B` → `wire=1,133,286 B` (**`4.19x` compression ratio**), `dedup_skipped=5000/5000`, offline FastCDC delta reuse `88.0%` (`11816 ms`) | `fidelity=true` |
+| **`[3]` Failover** | 48 MiB, pipe #2 severed mid-transfer | `requeued=1`, `eff=15.97 MB/s` (`3005 ms`, `zero_restart=true`) | `BLAKE3=true` |
+| **`[4]` Hot-Plug** | 48 MiB, `ATTACH_PIPE` HMAC mid-transfer | `pipe_id=2`, `eff=28.54 MB/s` (`1682 ms`) | `BLAKE3=true` |
+| **`[5]` 1 GiB Bounded-RAM** | 1024 MiB single-process sender + receiver | **`173.1 MB/s`** (`5914 ms`, `~15.2 MB` peak working set) | `BLAKE3=true` |
 
 - **Rust Workspace Tests:** `26 passed, 0 failed` (`railpipe-proto`: 9, `railpipe-core`: 17) + `3 passed` desktop WLAN tests
-- **`[1]` Large Stream** (96 MiB dual real TCP, shaped to 2.4 GHz Wi-Fi 6 + USB 2.0 ADB caps):
-  `wire=34.70 MB/s | eff=34.69 MB/s | 2767 ms | wifi-2.4ghz 40.00 MB (win=4) + usb-2.0-adb 57.00 MB (win=16) | BLAKE3=true`
-- **`[2]` Small-File Storm** (5,000 tiny code files):
-  `raw=4,747,964 B | wire=1,820,550 B | compression ratio=2.61x | offline FastCDC unit benchmark delta_reuse=88.0% (v0.2 wire) | dedup_skipped=5000/5000 | fidelity=true`
-- **`[3]` Failover** (48 MiB, pipe #2 severed mid-transfer):
-  `requeued=1 | eff=16.41 MB/s | 2925 ms | zero_restart=true | BLAKE3=true`
-- **`[4]` Hot-Plug** (48 MiB, `ATTACH_PIPE` HMAC mid-transfer):
-  `pipe_id=2 | eff=29.06 MB/s | 1652 ms | BLAKE3=true`
-- **`[5]` 1 GiB Bounded-RAM Check** (`railpipe-bench mem-check --size-mb 1024`):
-  `1024 MiB in 6119 ms (167.3 MB/s) | Peak Working Set: 15.2 MB (sender + receiver in one process) | BLAKE3=true`
-- **Overhead:** `34 B` exact frame overhead (`18 B` header + `16 B` BLAKE3 tag); `.part.meta` bitset `~1.25 KB` per `10 GiB` file.
+- **Protocol Overhead:** `34 B` exact frame overhead (`18 B` header + `16 B` BLAKE3 tag); `.part.meta` bitset `~1.25 KB` per `10 GiB` file.
 
 ## Quick Start
 

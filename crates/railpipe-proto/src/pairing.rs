@@ -122,7 +122,6 @@ impl PairingInfo {
     }
 }
 
-
 /// Strip non-digit characters from user-entered pairing codes (e.g. "482-917" -> "482917").
 pub fn normalize_pairing_code(input: &str) -> String {
     input.chars().filter(|c| c.is_ascii_digit()).collect()

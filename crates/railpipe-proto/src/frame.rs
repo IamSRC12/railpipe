@@ -303,7 +303,13 @@ mod tests {
         let mut wire = frame.encode().unwrap();
         wire[FRAME_HEADER_LEN] ^= 0xFF;
         let err = Frame::decode(&wire).unwrap_err();
-        assert!(matches!(err, FrameError::IntegrityMismatch { file_id: 1, chunk_idx: 2 }));
+        assert!(matches!(
+            err,
+            FrameError::IntegrityMismatch {
+                file_id: 1,
+                chunk_idx: 2
+            }
+        ));
     }
 
     #[test]
@@ -317,8 +323,7 @@ mod tests {
 
     #[test]
     fn empty_payload_frame_roundtrips_at_34_bytes() {
-        let frame = Frame::new(MsgType::Ping, 0, 0, Vec::new())
-            .with_flags(FrameFlags::ZERO_DEDUP);
+        let frame = Frame::new(MsgType::Ping, 0, 0, Vec::new()).with_flags(FrameFlags::ZERO_DEDUP);
         let wire = frame.encode().unwrap();
         assert_eq!(wire.len(), FRAME_OVERHEAD);
         assert_eq!(frame.wire_len(), FRAME_OVERHEAD);
@@ -388,8 +393,7 @@ mod tests {
             Frame::new(MsgType::Hello, 0, 0, b"hello".to_vec()),
             Frame::new(MsgType::SuperBlockData, 42, 1, vec![0x5A; 2048])
                 .with_flags(FrameFlags::SUPERBLOCK.with(FrameFlags::COMPRESSED_ZSTD)),
-            Frame::new(MsgType::SessionDone, 42, 2, Vec::new())
-                .with_flags(FrameFlags::LAST_CHUNK),
+            Frame::new(MsgType::SessionDone, 42, 2, Vec::new()).with_flags(FrameFlags::LAST_CHUNK),
         ];
 
         let mut buf = Vec::new();

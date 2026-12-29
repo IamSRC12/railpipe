@@ -57,7 +57,9 @@ pub fn sample_file_entropy(path: &Path, file_size: u64) -> Result<f64> {
 
 /// Classify a file into Lane A (small/compressible) or Lane B (large incompressible).
 pub fn classify_lane(file_size: u64, entropy_bits_per_byte: f64) -> LaneKind {
-    if file_size >= LANE_A_MAX_FILE_BYTES && entropy_bits_per_byte >= ENTROPY_INCOMPRESSIBLE_THRESHOLD {
+    if file_size >= LANE_A_MAX_FILE_BYTES
+        && entropy_bits_per_byte >= ENTROPY_INCOMPRESSIBLE_THRESHOLD
+    {
         LaneKind::LaneB
     } else {
         LaneKind::LaneA
@@ -77,7 +79,10 @@ mod tests {
 
         let random = crate::crypto::random_bytes::<4096>();
         let rand_h = shannon_entropy(&random);
-        assert!(rand_h > 7.5, "expected high entropy for random, got {rand_h}");
+        assert!(
+            rand_h > 7.5,
+            "expected high entropy for random, got {rand_h}"
+        );
         assert_eq!(classify_lane(10 * 1024 * 1024, rand_h), LaneKind::LaneB);
         // Files < 4 MiB stay in Lane A for super-block packing
         assert_eq!(classify_lane(1024 * 1024, rand_h), LaneKind::LaneA);

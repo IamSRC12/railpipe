@@ -15,7 +15,7 @@ use crate::error::{RailPipeError, Result};
 /// Create an `adb` Command configured with `CREATE_NO_WINDOW` on Windows
 /// so background polling never flashes a console window.
 fn adb_command() -> Command {
-#[cfg_attr(not(target_os = "windows"), allow(unused_mut))]
+    #[cfg_attr(not(target_os = "windows"), allow(unused_mut))]
     let mut cmd = Command::new("adb");
     #[cfg(target_os = "windows")]
     {
@@ -273,9 +273,7 @@ pub fn parse_adb_devices_output(text: &str) -> Vec<AdbDevice> {
     let mut devices = Vec::new();
     for line in text.lines() {
         let trimmed = line.trim();
-        if trimmed.is_empty()
-            || trimmed.starts_with("List of devices")
-            || trimmed.starts_with('*')
+        if trimmed.is_empty() || trimmed.starts_with("List of devices") || trimmed.starts_with('*')
         {
             continue;
         }

@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use railpipe_proto::{META_FLUSH_INTERVAL_BYTES, PartMeta};
+use railpipe_proto::{PartMeta, META_FLUSH_INTERVAL_BYTES};
 
 use crate::error::Result;
 

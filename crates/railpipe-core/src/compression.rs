@@ -90,7 +90,11 @@ mod tests {
     #[test]
     fn lz4_and_zstd_roundtrip() {
         let input = b"pub struct RailPipe { pub fast: bool, pub multi_path: bool }\n".repeat(400);
-        for codec in [CompressionCodec::Lz4, CompressionCodec::Zstd(1), CompressionCodec::Zstd(3)] {
+        for codec in [
+            CompressionCodec::Lz4,
+            CompressionCodec::Zstd(1),
+            CompressionCodec::Zstd(3),
+        ] {
             let (out, used) = compress(&input, codec).unwrap();
             assert_eq!(used, codec);
             assert!(out.len() < input.len() / 5);
@@ -101,7 +105,11 @@ mod tests {
 
     #[test]
     fn empty_and_incompressible_payloads_bypass_compression() {
-        for codec in [CompressionCodec::Lz4, CompressionCodec::Zstd(1), CompressionCodec::Zstd(3)] {
+        for codec in [
+            CompressionCodec::Lz4,
+            CompressionCodec::Zstd(1),
+            CompressionCodec::Zstd(3),
+        ] {
             let (empty_out, empty_used) = compress(&[], codec).unwrap();
             assert!(empty_out.is_empty());
             assert_eq!(empty_used, CompressionCodec::None);
@@ -129,8 +137,14 @@ mod tests {
     fn select_codec_follows_link_speed_thresholds() {
         assert_eq!(select_codec(LZ4_FAST_LINK_BPS), CompressionCodec::Lz4);
         assert_eq!(select_codec(LZ4_FAST_LINK_BPS * 2.0), CompressionCodec::Lz4);
-        assert_eq!(select_codec(12.0 * 1024.0 * 1024.0), CompressionCodec::Zstd(1));
-        assert_eq!(select_codec(4.0 * 1024.0 * 1024.0), CompressionCodec::Zstd(3));
+        assert_eq!(
+            select_codec(12.0 * 1024.0 * 1024.0),
+            CompressionCodec::Zstd(1)
+        );
+        assert_eq!(
+            select_codec(4.0 * 1024.0 * 1024.0),
+            CompressionCodec::Zstd(3)
+        );
     }
 
     #[test]
