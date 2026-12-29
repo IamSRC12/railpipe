@@ -22,83 +22,80 @@ data class RailPipePalette(
     val textPrimary: Color,
     val textSecondary: Color,
     val textMuted: Color,
-    val accent: Color,
-    val accentSoft: Color,
-    val accentText: Color,
-    val success: Color,
-    val successSoft: Color,
+    val forest: Color,
+    val forestText: Color,
+    val sage: Color,
+    val sageSoft: Color,
+    val sageBorder: Color,
+    val ringTrack: Color,
     val warning: Color,
     val warningSoft: Color,
     val danger: Color,
     val dangerSoft: Color,
-    val laneA: Color,
-    val laneB: Color,
 )
 
 private val LightPalette = RailPipePalette(
-    bg = Color(0xFFF4F6F8),
+    bg = Color(0xFFF4F3EE),
     surface = Color(0xFFFFFFFF),
-    surfaceAlt = Color(0xFFF8FAFC),
-    border = Color(0xFFDCE2E8),
-    borderStrong = Color(0xFFBAC4D0),
-    textPrimary = Color(0xFF0F172A),
-    textSecondary = Color(0xFF334155),
-    textMuted = Color(0xFF64748B),
-    accent = Color(0xFF1D4ED8),
-    accentSoft = Color(0xFFEFF6FF),
-    accentText = Color(0xFFFFFFFF),
-    success = Color(0xFF047857),
-    successSoft = Color(0xFFECFDF5),
-    warning = Color(0xFFB45309),
-    warningSoft = Color(0xFFFFFBEB),
+    surfaceAlt = Color(0xFFF7F6F1),
+    border = Color(0xFFE5E3DA),
+    borderStrong = Color(0xFFD4D1C5),
+    textPrimary = Color(0xFF1C221F),
+    textSecondary = Color(0xFF555F5A),
+    textMuted = Color(0xFF818A85),
+    forest = Color(0xFF1E4634),
+    forestText = Color(0xFFF8FAF8),
+    sage = Color(0xFF2E7D5B),
+    sageSoft = Color(0xFFE6F2EC),
+    sageBorder = Color(0xFFC5E0D2),
+    ringTrack = Color(0xFFE5E7E2),
+    warning = Color(0xFFA16207),
+    warningSoft = Color(0xFFFEF9C3),
     danger = Color(0xFFB91C1C),
-    dangerSoft = Color(0xFFFEF2F2),
-    laneA = Color(0xFF0369A1),
-    laneB = Color(0xFF475569),
+    dangerSoft = Color(0xFFFEE2E2),
 )
 
 private val DarkPalette = RailPipePalette(
-    bg = Color(0xFF0B0F14),
-    surface = Color(0xFF121820),
-    surfaceAlt = Color(0xFF171F2A),
-    border = Color(0xFF243040),
-    borderStrong = Color(0xFF35455B),
-    textPrimary = Color(0xFFE6EDF5),
-    textSecondary = Color(0xFFB6C2D2),
-    textMuted = Color(0xFF7B8B9F),
-    accent = Color(0xFF60A5FA),
-    accentSoft = Color(0xFF132238),
-    accentText = Color(0xFF081220),
-    success = Color(0xFF34D399),
-    successSoft = Color(0xFF0B251D),
+    bg = Color(0xFF111513),
+    surface = Color(0xFF1B221E),
+    surfaceAlt = Color(0xFF151B18),
+    border = Color(0xFF2A342E),
+    borderStrong = Color(0xFF39463E),
+    textPrimary = Color(0xFFEEF2EF),
+    textSecondary = Color(0xFFA8B5AE),
+    textMuted = Color(0xFF7A8880),
+    forest = Color(0xFF348C66),
+    forestText = Color(0xFF0A1710),
+    sage = Color(0xFF48B384),
+    sageSoft = Color(0xFF183226),
+    sageBorder = Color(0xFF244D3B),
+    ringTrack = Color(0xFF26312B),
     warning = Color(0xFFFBBF24),
-    warningSoft = Color(0xFF291F0B),
+    warningSoft = Color(0xFF2A220C),
     danger = Color(0xFFF87171),
-    dangerSoft = Color(0xFF2C1316),
-    laneA = Color(0xFF38BDF8),
-    laneB = Color(0xFF94A3B8),
+    dangerSoft = Color(0xFF2E1515),
 )
 
-val LocalRailPipeColors = staticCompositionLocalOf { DarkPalette }
+val LocalRailPipeColors = staticCompositionLocalOf { LightPalette }
 
-private val SharpShapes = Shapes(
-    extraSmall = RoundedCornerShape(2.dp),
-    small = RoundedCornerShape(2.dp),
-    medium = RoundedCornerShape(2.dp),
-    large = RoundedCornerShape(2.dp),
-    extraLarge = RoundedCornerShape(2.dp),
+private val OrganicShapes = Shapes(
+    extraSmall = RoundedCornerShape(8.dp),
+    small = RoundedCornerShape(12.dp),
+    medium = RoundedCornerShape(16.dp),
+    large = RoundedCornerShape(20.dp),
+    extraLarge = RoundedCornerShape(28.dp),
 )
 
 @Composable
 fun RailPipeTheme(
-    darkTheme: Boolean,
+    darkTheme: Boolean = false,
     content: @Composable () -> Unit,
 ) {
     val palette = if (darkTheme) DarkPalette else LightPalette
     val colorScheme = if (darkTheme) {
         darkColorScheme(
-            primary = palette.accent,
-            onPrimary = palette.accentText,
+            primary = palette.forest,
+            onPrimary = palette.forestText,
             background = palette.bg,
             onBackground = palette.textPrimary,
             surface = palette.surface,
@@ -110,8 +107,8 @@ fun RailPipeTheme(
         )
     } else {
         lightColorScheme(
-            primary = palette.accent,
-            onPrimary = palette.accentText,
+            primary = palette.forest,
+            onPrimary = palette.forestText,
             background = palette.bg,
             onBackground = palette.textPrimary,
             surface = palette.surface,
@@ -126,7 +123,7 @@ fun RailPipeTheme(
     CompositionLocalProvider(LocalRailPipeColors provides palette) {
         MaterialTheme(
             colorScheme = colorScheme,
-            shapes = SharpShapes,
+            shapes = OrganicShapes,
             content = content,
         )
     }

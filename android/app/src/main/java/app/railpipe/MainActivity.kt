@@ -9,7 +9,6 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -32,8 +31,10 @@ import app.railpipe.core.SpeedTestClient
 import app.railpipe.core.TransferService
 import app.railpipe.ui.RailPipeScreen
 import app.railpipe.ui.RailPipeTheme
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
 
 class MainActivity : ComponentActivity() {
@@ -52,6 +53,7 @@ class MainActivity : ComponentActivity() {
     private val speedResultState = mutableStateOf<AndroidSpeedTestResult?>(null)
     private val speedErrorState = mutableStateOf<String?>(null)
     private val autoConnectDevicesState = mutableStateOf<Set<String>>(emptySet())
+    private val wifiBandState = mutableStateOf("2.4")
 
     private val openFilesLauncher = registerForActivityResult(
         ActivityResultContracts.OpenMultipleDocuments(),
@@ -74,12 +76,13 @@ class MainActivity : ComponentActivity() {
         directApClient = DirectApClient(this)
         receivedDir = File(getExternalFilesDir(null) ?: filesDir, "received").apply { mkdirs() }
         autoConnectDevicesState.value = loadAutoConnectDevices()
+        wifiBandState.value = RailPipeBridge.detectWifiBandGhz(this)
         refreshReceivedPackages()
         requestRuntimePermissions()
 
         setContent {
-            val systemDark = isSystemInDarkTheme()
-            var darkTheme by remember { mutableStateOf(systemDark) }
+            // Default to warm organic paper light theme matching the RailPipe design
+            var darkTheme by remember { mutableStateOf(false) }
             val scope = rememberCoroutineScope()
 
             val isHosting by RailPipeBridge.isHosting.collectAsState()
@@ -102,16 +105,32 @@ class MainActivity : ComponentActivity() {
             val speedResult by speedResultState
             val speedError by speedErrorState
             val autoConnectDevices by autoConnectDevicesState
+            val wifiBand by wifiBandState
 
             LaunchedEffect(Unit) {
                 RailPipeBridge.getOrInitEngine()
-                // Background nearby LAN device auto-detect loop
+                // Auto-start Receive on LAN so the 6-digit PIN is immediately visible on open
+                if (!RailPipeBridge.isHosting.value) {
+                    val band = RailPipeBridge.detectWifiBandGhz(this@MainActivity)
+                    wifiBandState.value = band
+                    val lanIp = withContext(Dispatchers.IO) { RailPipeBridge.getLocalLanIp() }
+                    TransferService.start(this@MainActivity, "Ready on Wi-Fi ($band GHz) & USB")
+                    RailPipeBridge.startHost(
+                        destDir = receivedDir,
+                        hostIp = lanIp,
+                        bindPort = RailPipeBridge.DEFAULT_TCP_PORT,
+                        directAp = false,
+                        encryptDirectAp = false,
+                        bandGhz = band,
+                    )
+                }
                 while (true) {
+                    wifiBandState.value = RailPipeBridge.detectWifiBandGhz(this@MainActivity)
                     if (!isSendingState.value) {
                         val found = LanDiscoveryClient.scanOnce(1500)
                         lanPeersState.value = found
                     }
-                    delay(3000)
+                    delay(3500)
                 }
             }
 
@@ -120,6 +139,7 @@ class MainActivity : ComponentActivity() {
                     darkTheme = darkTheme,
                     onToggleTheme = { darkTheme = !darkTheme },
                     isHosting = isHosting,
+                    wifiBandGhz = directApState.bandGhz ?: wifiBand,
                     directApState = directApState,
                     clientApState = clientApState,
                     pairingInfo = pairingInfo,
@@ -170,21 +190,24 @@ class MainActivity : ComponentActivity() {
                     },
                     onEncryptDirectApChange = { encryptDirectApState.value = it },
                     onStartHostLan = {
-                        TransferService.start(this@MainActivity, "Ready to Receive on Wi-Fi & USB")
+                        val band = RailPipeBridge.detectWifiBandGhz(this@MainActivity)
+                        wifiBandState.value = band
+                        TransferService.start(this@MainActivity, "Ready on Wi-Fi ($band GHz) & USB")
                         scope.launch {
-                            val lanIp = RailPipeBridge.getLocalLanIp()
+                            val lanIp = withContext(Dispatchers.IO) { RailPipeBridge.getLocalLanIp() }
                             RailPipeBridge.startHost(
                                 destDir = receivedDir,
                                 hostIp = lanIp,
                                 bindPort = RailPipeBridge.DEFAULT_TCP_PORT,
                                 directAp = false,
                                 encryptDirectAp = false,
+                                bandGhz = band,
                             )
                             refreshReceivedPackages()
                         }
                     },
                     onStartHostWithDirectAp = {
-                        TransferService.start(this@MainActivity, "Hosting Direct AP on port 47200")
+                        TransferService.start(this@MainActivity, "Hosting Direct 5 GHz AP")
                         directApHost.start(
                             onReady = { ap ->
                                 scope.launch {

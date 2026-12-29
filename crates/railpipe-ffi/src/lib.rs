@@ -323,10 +323,9 @@ impl RailPipeEngine {
         let dev_name = self.device_name.clone();
         let security_mode = pairing.security_mode;
         let pairing_code = pairing.pairing_code();
-        let advertised_pipe = if pairing.band_ghz.as_deref() == Some("2.4") {
-            PipeKind::Wifi24
-        } else {
-            PipeKind::Wifi5
+        let advertised_pipe = match pairing.band_ghz.as_deref() {
+            Some("5") | Some("6") => PipeKind::Wifi5,
+            _ => PipeKind::Wifi24,
         };
 
         self.runtime.spawn(async move {

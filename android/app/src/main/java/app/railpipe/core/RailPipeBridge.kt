@@ -411,6 +411,24 @@ object RailPipeBridge : FfiProgressListener {
     /**
      * Best-effort local IPv4 address for LAN Receive mode (falls back to Direct AP 192.168.49.1).
      */
+    /**
+     * Detect the actual Wi-Fi band ("5", "6", or "2.4") from Android's active Wi-Fi link
+     * so Windows/peers never mislabel a 2.4 GHz link as 5 GHz.
+     */
+    @Suppress("DEPRECATION")
+    fun detectWifiBandGhz(context: Context): String {
+        return runCatching {
+            val wm = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? android.net.wifi.WifiManager
+            val freq = wm?.connectionInfo?.frequency ?: 0
+            when {
+                freq >= 5900 -> "6"
+                freq >= 4900 -> "5"
+                freq in 2400..2500 -> "2.4"
+                else -> "2.4"
+            }
+        }.getOrDefault("2.4")
+    }
+
     fun getLocalLanIp(): String {
         return runCatching {
             val ifaces = java.net.NetworkInterface.getNetworkInterfaces()

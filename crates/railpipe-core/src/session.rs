@@ -698,7 +698,7 @@ impl RailPipeSender {
         duration_ms: u64,
     ) -> Result<SpeedTestResultMsg> {
         let clamped_ms = duration_ms.clamp(500, 10_000);
-        let chunk_size: u32 = 256 * 1024; // 256 KiB bursts for snappy measurement
+        let chunk_size: u32 = 512 * 1024; // 512 KiB bursts for low syscall/framing overhead
         let start_msg = SpeedTestStartMsg {
             duration_ms: clamped_ms,
             chunk_size,
@@ -712,12 +712,12 @@ impl RailPipeSender {
         ))
         .await?;
 
-        let payload = vec![0x5Au8; chunk_size as usize];
+        // Reuse a single pre-allocated Frame to avoid per-chunk heap cloning
+        let chunk_frame = Frame::new(MsgType::SpeedTestChunk, 0, 0, vec![0x5Au8; chunk_size as usize]);
         let deadline = Instant::now() + Duration::from_millis(clamped_ms);
         let mut seq = 0u32;
         while Instant::now() < deadline {
-            let frame = Frame::new(MsgType::SpeedTestChunk, 0, seq, payload.clone());
-            pipe.send_frame(&frame).await?;
+            pipe.send_frame(&chunk_frame).await?;
             seq = seq.wrapping_add(1);
         }
         // Signal end of burst
