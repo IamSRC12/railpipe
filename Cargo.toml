@@ -26,7 +26,7 @@ socket2 = { version = "0.5", features = ["all"] }
 lz4_flex = "0.11"
 zstd = "0.13"
 rayon = "1.10"
-x25519-dalek = { version = "2.0", features = ["static_secrets"] }
+x25519-dalek = { version = "3.0", features = ["static_secrets"] }
 chacha20poly1305 = "0.10"
 hkdf = "0.12"
 sha2 = "0.10"
