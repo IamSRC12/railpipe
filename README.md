@@ -2,7 +2,7 @@
 
 Open-source, zero-cloud, multi-path local file transfer protocol and cross-platform app (`Android ↔ Windows`, `Android ↔ Android`) that bonds **Direct Wi-Fi / LAN** and **USB (ADB multi-stream)** simultaneously.
 
-- **[Download Latest Release (`v0.1.0`)](https://github.com/IamSRC12/railpipe/releases/latest)** · [Protocol Spec](docs/PROTOCOL.md) · Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE)
+- **[Download Latest Release (`v0.2.0`)](https://github.com/IamSRC12/railpipe/releases/latest)** · [Protocol Spec](docs/PROTOCOL.md) · Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE)
 
 ## Screenshots
 
@@ -14,8 +14,8 @@ Open-source, zero-cloud, multi-path local file transfer protocol and cross-platf
 
 ## Installers (GitHub Releases)
 
-- **Windows (Inno Setup, zero-UAC per-user install):** `RailPipe-Setup-0.1.0-x64.exe` — built from [packaging/windows/railpipe.iss](packaging/windows/railpipe.iss) (`PrivilegesRequired=lowest`, Start Menu & optional Desktop shortcut, optional `railpipe-bench.exe`, clean uninstaller, WebView2 check).
-- **Android (signed release APK, R8 minified, `arm64-v8a` + `armeabi-v7a`):** `RailPipe-0.1.0-android.apk`.
+- **Windows (Inno Setup, zero-UAC per-user install):** `RailPipe-Setup-0.2.0-x64.exe` — built from [packaging/windows/railpipe.iss](packaging/windows/railpipe.iss) (`PrivilegesRequired=lowest`, Start Menu & optional Desktop shortcut, optional `railpipe-bench.exe`, clean uninstaller, WebView2 check).
+- **Android (APK, `arm64-v8a` + `armeabi-v7a`):** `RailPipe-0.2.0-android.apk`.
 
 ## Architecture (Zero-Firewall-Popup Rule)
 
@@ -38,7 +38,7 @@ Windows Firewall silently drops unsolicited inbound connections from unfamiliar 
 +----------------------------------+             +----------------------------------+
 ```
 
-**v0.1.0 Direction Support:** `Windows → Android` and `Android → Android` are fully implemented. `Android → Windows` receiving is planned for **v0.2** (Windows desktop stays outbound-only to avoid inbound firewall popups).
+**v0.2.0 Direction Support:** `Windows → Android` and `Android → Android` are fully implemented. `Android → Windows` receiving remains on the roadmap (Windows desktop stays outbound-only to avoid inbound firewall popups).
 
 ### Core Protocol Highlights
 - **34-byte exact binary framing overhead:** `18 B` header (`"RPIP"` magic, type, flags, file ID, chunk index, payload len) + `16 B` truncated BLAKE3 integrity tag.

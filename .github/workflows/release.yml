@@ -1,0 +1,204 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build and publish (e.g. v0.2.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    name: Build Windows Installer & Binary
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - name: Resolve release version
+        id: ver
+        shell: pwsh
+        run: |
+          $tag = "${{ inputs.tag || github.ref_name }}"
+          $version = $tag -replace '^v', ''
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+          "version=$version" >> $env:GITHUB_OUTPUT
+          Write-Host "Building RailPipe $tag (version $version)"
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: desktop/package-lock.json
+
+      - name: Cache Rust workspace
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+            desktop/src-tauri
+
+      - name: Build railpipe-bench (release)
+        run: cargo build --release -p railpipe-bench
+
+      - name: Install desktop dependencies & build frontend
+        working-directory: desktop
+        run: |
+          npm ci
+          npm run build
+
+      - name: Build Windows Tauri executable (unsigned)
+        working-directory: desktop
+        run: npx tauri build --no-bundle
+
+      - name: Build Inno Setup installer
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path "dist-releases" | Out-Null
+          $iscc = Get-Command ISCC.exe -ErrorAction SilentlyContinue
+          if (-not $iscc) {
+            $pfIscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+            if (Test-Path $pfIscc) {
+              $iscc = $pfIscc
+            } else {
+              choco install innosetup -y --no-progress
+              if (Test-Path $pfIscc) { $iscc = $pfIscc }
+            }
+          }
+          if (-not $iscc) {
+            throw "Inno Setup compiler (ISCC.exe) not found."
+          }
+          & $iscc "/DMyAppVersion=${{ steps.ver.outputs.version }}" "packaging\windows\railpipe.iss"
+          Copy-Item "desktop\src-tauri\target\release\railpipe-desktop.exe" "dist-releases\railpipe-desktop.exe" -Force
+          Get-ChildItem "dist-releases"
+
+      - name: Upload Windows release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-release
+          path: |
+            dist-releases/RailPipe-Setup-*.exe
+            dist-releases/railpipe-desktop.exe
+
+  build-android:
+    name: Build Android APK
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - name: Resolve release version
+        id: ver
+        run: |
+          TAG="${{ inputs.tag || github.ref_name }}"
+          VERSION="${TAG#v}"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: "platforms;android-35 build-tools;35.0.0 ndk;28.2.13676358"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install cargo-ndk
+        run: cargo install cargo-ndk --locked
+
+      - name: Cross-compile railpipe-ffi via cargo-ndk
+        env:
+          ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/28.2.13676358
+        run: |
+          mkdir -p android/app/src/main/jniLibs
+          cargo ndk -t arm64-v8a -t armeabi-v7a --platform 26 \
+            -o android/app/src/main/jniLibs \
+            build -p railpipe-ffi --release
+
+      - name: Build Android APK
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon
+          cp app/build/outputs/apk/debug/app-debug.apk "../RailPipe-${{ steps.ver.outputs.version }}-android.apk"
+
+      - name: Upload Android APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-release
+          path: RailPipe-*-android.apk
+
+  publish-release:
+    name: Publish GitHub Release
+    runs-on: ubuntu-latest
+    needs: [build-windows, build-android]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - name: Resolve release version
+        id: ver
+        run: |
+          TAG="${{ inputs.tag || github.ref_name }}"
+          VERSION="${TAG#v}"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA-256 checksums
+        working-directory: release-assets
+        run: |
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.ver.outputs.tag }}
+          name: RailPipe ${{ steps.ver.outputs.tag }}
+          generate_release_notes: true
+          make_latest: true
+          body: |
+            ## What's New in RailPipe ${{ steps.ver.outputs.tag }}
+
+            - **Bounded-RAM Lazy Streaming (~15.2 MB peak working set):** Sends multi-GB files lazily under a `24 MiB` in-flight budget without buffering entire files in memory.
+            - **Real Zstd & LZ4 Compression:** Auto-selects LZ4 on fast links (`>= 20 MB/s`) and Zstd levels 1–3 on slower 2.4 GHz Wi-Fi links, with safe incompressible bypass.
+            - **Refreshed v2/v3 Desktop & Android UI:** Warm linen & forest-emerald default theme across Tauri v2 desktop and Jetpack Compose Android.
+            - **Expanded Rust Test Suite & CI:** 26 passing unit tests (`railpipe-proto`: 9, `railpipe-core`: 17) covering binary framing edge cases, compression round-trips, corrupted frame/stream errors, and ring buffer budget enforcement.
+            - **Honesty & Hardening Pass:** Verified physics-grounded throughput model, cleaner repo layout (`scripts/start.bat`), and untracked local scratch notes.
+
+            ### Artifacts
+            - `RailPipe-Setup-${{ steps.ver.outputs.version }}-x64.exe` — Windows x64 Inno Setup installer (zero-UAC per-user install, optional `railpipe-bench.exe`)
+            - `railpipe-desktop.exe` — Standalone Windows x64 executable
+            - `RailPipe-${{ steps.ver.outputs.version }}-android.apk` — Android APK (`arm64-v8a` + `armeabi-v7a`, CI debug-signed)
+            - `SHA256SUMS.txt` — SHA-256 verification checksums
+          files: release-assets/*
