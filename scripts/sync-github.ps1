@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    Stages, commits, and pushes changes to the private GitHub repository.
+    Stages, commits, and pushes changes to the GitHub repository.
 #>
 [CmdletBinding()]
 param(

@@ -1,6 +1,6 @@
 # RailPipe Repository Guidelines (`AGENT.md`)
 
-- **Private GitHub Repository:** `https://github.com/IamSRC12/railpipe` (private).
+- **Public GitHub Repository:** `https://github.com/IamSRC12/railpipe` (public).
 - **Mandatory Sync Rule:** Whenever any code, config, doc, packaging, or screenshot change is made in this repo, commit with a clear conventional commit message and `git push` to `origin main` (use `scripts/sync-github.ps1` if desired).
 - **Zero-Cloud & Hard Quality Rules:** Zero stubs, zero mock transports, zero `todo!()` placeholders. Never commit secrets, `*.jks`, `*.keystore`, `keystore.properties`, `local.properties`, `target/`, `node_modules/`, or `build/`.
 - **Release Packaging:**
