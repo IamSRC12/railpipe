@@ -26,3 +26,8 @@ Thumbs.db
 *.tmp
 bench*.out
 bench*.err
+
+# Local scratch & agent notes
+code.txt
+CODE.TXT
+AGENT.md

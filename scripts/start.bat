@@ -2,7 +2,7 @@
 setlocal enabledelayedexpansion
 title RailPipe Launcher
 
-cd /d "%~dp0"
+cd /d "%~dp0..\"
 
 :menu
 cls
@@ -35,13 +35,13 @@ goto menu
 
 :preflight
 cls
-powershell -ExecutionPolicy Bypass -File "%~dp0scripts\preflight.ps1"
+powershell -ExecutionPolicy Bypass -File "%~dp0..\scripts\preflight.ps1"
 pause
 goto menu
 
 :install_iperf3
 cls
-powershell -ExecutionPolicy Bypass -File "%~dp0scripts\preflight.ps1" -InstallIperf3
+powershell -ExecutionPolicy Bypass -File "%~dp0..\scripts\preflight.ps1" -InstallIperf3
 pause
 goto menu
 
@@ -54,12 +54,12 @@ goto menu
 
 :windows
 cls
-if not exist "%~dp0desktop\package.json" (
+if not exist "%~dp0..\desktop\package.json" (
     echo [ERROR] desktop\package.json not found.
     pause
     goto menu
 )
-pushd "%~dp0desktop"
+pushd "%~dp0..\desktop"
 if not exist "node_modules" (
     echo Installing desktop npm dependencies...
     call npm install
@@ -72,7 +72,7 @@ goto menu
 
 :build_windows
 cls
-pushd "%~dp0desktop"
+pushd "%~dp0..\desktop"
 if not exist "node_modules" (
     call npm install
 )
@@ -85,14 +85,14 @@ goto menu
 :android
 cls
 echo [1/3] Building Android Rust FFI libraries (cargo-ndk)...
-powershell -ExecutionPolicy Bypass -File "%~dp0scripts\build-android-libs.ps1"
+powershell -ExecutionPolicy Bypass -File "%~dp0..\scripts\build-android-libs.ps1"
 if errorlevel 1 (
     echo [ERROR] Failed to build Android native libraries.
     pause
     goto menu
 )
 echo [2/3] Building Android debug APK...
-pushd "%~dp0android"
+pushd "%~dp0..\android"
 if exist "gradlew.bat" (
     call gradlew.bat assembleDebug
 ) else (
@@ -108,7 +108,7 @@ if errorlevel 1 (
     goto menu
 )
 popd
-set "APK=%~dp0android\app\build\outputs\apk\debug\app-debug.apk"
+set "APK=%~dp0..\android\app\build\outputs\apk\debug\app-debug.apk"
 if not exist "%APK%" (
     echo [ERROR] APK not found at %APK%
     pause
@@ -123,9 +123,9 @@ goto menu
 cls
 echo Running Rust workspace tests...
 cargo test -p railpipe-proto -p railpipe-core
-if exist "%~dp0desktop\package.json" (
+if exist "%~dp0..\desktop\package.json" (
     echo Checking desktop frontend build...
-    pushd "%~dp0desktop"
+    pushd "%~dp0..\desktop"
     call npm run build
     popd
 )

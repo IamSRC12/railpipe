@@ -87,9 +87,9 @@ Run on real loopback kernel TCP sockets (`railpipe-bench`):
 ## Quick Start
 
 ### Interactive Launcher (Windows)
-Double-click `start.bat` or run it from a terminal:
+Double-click `scripts\start.bat` or run it from a terminal:
 ```bat
-start.bat
+scripts\start.bat
 ```
 Menu options: `[1] Preflight Check`, `[2] Run Core Benchmarks`, `[3] Launch Windows App (Dev)`, `[4] Build & ADB-Install Android APK (Rebuilds Rust .so)`, `[5] Run Full Test Suite`, `[6] Install iperf3 (WinGet)`, `[7] Build Windows Release App`, `[Q] Quit`.
 
