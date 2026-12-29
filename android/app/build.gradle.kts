@@ -107,5 +107,5 @@ dependencies {
     implementation("net.java.dev.jna:jna:5.15.0@aar")
 
     // QR code generation (pure Java, zero private SDK dependencies)
-    implementation("com.google.zxing:core:3.5.3")
+    implementation("com.google.zxing:core:3.6.0")
 }
